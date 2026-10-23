@@ -4,7 +4,8 @@ module DTS.Prover.Wani.Prove
 (
   display,
   prove',
-  prove'WithLog
+  prove'WithLog,
+  proveWithTerm
 ) where
 
 import qualified Interface.Tree as UDT
@@ -75,8 +76,33 @@ prove' = prove'WithLog Nothing
 
 -- | Prover with optional structured event logging for visualization
 prove'WithLog :: Maybe SearchLog -> QT.ProverBuilder
-prove'WithLog mLog QT.ProofSearchSetting{..} (DdB.ProofSearchQuery sig ctx typ) =  -- LiftT IO (Tree (U.Judgment U.DTT) UDTTrule)
-  let setting = WB.Setting {
+prove'WithLog mLog psSetting@QT.ProofSearchSetting{..} (DdB.ProofSearchQuery sig ctx typ) =  -- LiftT IO (Tree (U.Judgment U.DTT) UDTTrule)
+  let setting = waniSetting mLog psSetting
+      ioResult = hojo ctx ((A.aEntityName,DdB.Type):sig) typ setting (M.maybe Nothing (\t -> M.Just $ toEnum (t * (10^9))) maxTime)
+  in ListT.lift ioResult >>= \result ->
+    ListT.fromFoldable (map A.aTreeTojTree' (WB.trees result))
+
+-- | Builds Wani's derivation of a given proof term: the term goes into the
+-- goal, so the rules decompose it instead of searching. Not bounded by time:
+-- callers must bound it, since efq and dne still search for their premise
+-- (their subgoals carry no term).
+proveWithTerm :: QT.ProofSearchSetting -> DdB.ProofSearchQuery -> DdB.Preterm -> IO [UDT.Tree QT.DTTrule DdB.Judgment]
+proveWithTerm psSetting (DdB.ProofSearchQuery sig ctx typ) term =
+  let setting = (waniSetting Nothing psSetting) { WB.timeLimit = M.Nothing }
+      sigEnv = map (Data.Bifunctor.second A.fromDT2A) ((A.aEntityName,DdB.Type):sig)
+      varEnv = map A.fromDT2A ctx
+      goal = WB.Goal sigEnv varEnv (M.Just (A.fromDT2A term)) [A.fromDT2A typ]
+      -- Deepening as the search does: starting at the full depth lets failing
+      -- branches run to it before the proof is returned.
+      atDepth d = BR.deduce' goal 1 setting { WB.maxdepth = d } >>= \result ->
+        if null (WB.trees result) && d < WB.maxdepth setting
+          then atDepth (d + 1)
+          else return result
+  in map A.aTreeTojTree' . WB.trees <$> atDepth 1
+
+waniSetting :: Maybe SearchLog -> QT.ProofSearchSetting -> WB.Setting
+waniSetting mLog QT.ProofSearchSetting{..} =
+  WB.Setting {
         WB.mode = case logicSystem of
                     Nothing -> WB.Plain
                     Just QT.Intuitionistic -> WB.WithEFQ
@@ -100,7 +126,4 @@ prove'WithLog mLog QT.ProofSearchSetting{..} (DdB.ProofSearchQuery sig ctx typ) 
         WB.searchLogSubgoalIndex = Nothing,
         WB.searchLogParentGoalId = Nothing,
         WB.searchLogSubgoalSetId = Nothing
-        };
-      ioResult = hojo ctx ((A.aEntityName,DdB.Type):sig) typ setting (M.maybe Nothing (\t -> M.Just $ toEnum (t * (10^9))) maxTime)
-  in ListT.lift ioResult >>= \result ->
-    ListT.fromFoldable (map A.aTreeTojTree' (WB.trees result))
+        }
