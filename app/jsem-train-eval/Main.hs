@@ -1112,6 +1112,117 @@ waniTermRoundtripMain args = case args of
       putStrLn $ o ++ ": " ++ show n
   _ -> error "Usage: jsem-train-eval-exe --wani-term-roundtrip jsemDataPath maxDepth maxTime id1,id2,..."
 
+-- ============================================
+-- --wani-term-llm-cases: can Wani build its tree from a term an LLM wrote?
+-- ============================================
+
+-- | TPTP problems Wani failed on in the evaluation runs, with goals and proof
+-- terms written by hand (by Claude), since src/TPTP/Convert.hs mistranslates some.
+-- ↔ is a pair of implications, as in Convert.hs.
+llmCases :: [(String, DTT.ProofSearchQuery, DTT.Preterm)]
+llmCases =
+  [ ( "SYN919+1"
+    , query [("r", pred2)] $
+        imp (conj (forall2 (imp (r x1 x0) (r x0 x1)))
+                  (forall3 (imp (conj (r x2 x1) (r x1 x0)) (r x2 x0))))
+            (forall2 (imp (r x1 x0) (r x1 x1)))
+    , DTT.Lam $ DTT.Lam $ DTT.Lam $ DTT.Lam $
+        DTT.App (apps (DTT.Proj DTT.Snd (DTT.Var 3)) [DTT.Var 2, DTT.Var 1, DTT.Var 2])
+                (DTT.Pair (DTT.Var 0) (apps (DTT.Proj DTT.Fst (DTT.Var 3)) [DTT.Var 2, DTT.Var 1, DTT.Var 0]))
+    )
+  , ( "SYN922+1"
+    , query [("p", pred1), ("q", pred1)] $
+        iff (DTT.Pi DTT.Entity (conj (p x0) (q x0)))
+            (conj (DTT.Pi DTT.Entity (p x0)) (DTT.Pi DTT.Entity (q x0)))
+    , DTT.Pair
+        (DTT.Lam $ DTT.Pair (DTT.Lam $ DTT.Proj DTT.Fst (DTT.App (DTT.Var 1) (DTT.Var 0)))
+                            (DTT.Lam $ DTT.Proj DTT.Snd (DTT.App (DTT.Var 1) (DTT.Var 0))))
+        (DTT.Lam $ DTT.Lam $ DTT.Pair (DTT.App (DTT.Proj DTT.Fst (DTT.Var 1)) (DTT.Var 0))
+                                      (DTT.App (DTT.Proj DTT.Snd (DTT.Var 1)) (DTT.Var 0)))
+    )
+  , ( "SYN936+1"
+    , query [("c", DTT.Type), ("p", pred1)] $
+        iff (DTT.Pi DTT.Entity (imp c (p x0)))
+            (imp c (DTT.Pi DTT.Entity (p x0)))
+    , DTT.Pair
+        (DTT.Lam $ DTT.Lam $ DTT.Lam $ apps (DTT.Var 2) [DTT.Var 0, DTT.Var 1])
+        (DTT.Lam $ DTT.Lam $ DTT.Lam $ apps (DTT.Var 2) [DTT.Var 0, DTT.Var 1])
+    )
+  , ( "SYN724+1"
+    , query [("r", pred1), ("s", pred1)] $
+        iff (DTT.Pi DTT.Entity (imp (r1 x0) (s1 x0)))
+            (DTT.Pi DTT.Entity (iff (conj (r1 x0) (s1 x0)) (r1 x0)))
+    , DTT.Pair
+        (DTT.Lam $ DTT.Lam $ DTT.Pair
+           (DTT.Lam $ DTT.Proj DTT.Fst (DTT.Var 0))
+           (DTT.Lam $ DTT.Pair (DTT.Var 0) (apps (DTT.Var 2) [DTT.Var 1, DTT.Var 0])))
+        (DTT.Lam $ DTT.Lam $ DTT.Lam $
+           DTT.Proj DTT.Snd (DTT.App (DTT.Proj DTT.Snd (DTT.App (DTT.Var 2) (DTT.Var 1))) (DTT.Var 0)))
+    )
+  , ( "SYN966+1"
+    , query [("eq", pred2), ("a_member_of", pred2)] $
+        imp (forall2 (iff (eq x1 x0) (DTT.Pi DTT.Entity (iff (member x0 x2) (member x0 x1)))))
+            (forall2 (imp (eq x1 x0) (eq x0 x1)))
+    , let k = DTT.App (DTT.Proj DTT.Fst (apps (DTT.Var 4) [DTT.Var 3, DTT.Var 2])) (DTT.Var 1)
+          kz = DTT.App k (DTT.Var 0)
+      in DTT.Lam $ DTT.Lam $ DTT.Lam $ DTT.Lam $
+           DTT.App (DTT.Proj DTT.Snd (apps (DTT.Var 3) [DTT.Var 1, DTT.Var 2]))
+                   (DTT.Lam $ DTT.Pair (DTT.Proj DTT.Snd kz) (DTT.Proj DTT.Fst kz))
+    )
+  ]
+  where
+    query sig = DTT.ProofSearchQuery sig []
+    pred1 = DTT.Pi DTT.Entity DTT.Type
+    pred2 = DTT.Pi DTT.Entity (DTT.Pi DTT.Entity DTT.Type)
+    shift1 t = DTT.shiftIndices t 1 0
+    imp a b = DTT.Pi a (shift1 b)
+    conj a b = DTT.Sigma a (shift1 b)
+    iff a b = conj (imp a b) (imp b a)
+    forall2 = DTT.Pi DTT.Entity . DTT.Pi DTT.Entity
+    forall3 = DTT.Pi DTT.Entity . forall2
+    apps = foldl DTT.App
+    x0 = DTT.Var 0
+    x1 = DTT.Var 1
+    x2 = DTT.Var 2
+    c = DTT.Con "c"
+    p = DTT.App (DTT.Con "p")
+    q = DTT.App (DTT.Con "q")
+    r1 = DTT.App (DTT.Con "r")
+    s1 = DTT.App (DTT.Con "s")
+    r a b = apps (DTT.Con "r") [a, b]
+    eq a b = apps (DTT.Con "eq") [a, b]
+    member a b = apps (DTT.Con "a_member_of") [a, b]
+
+waniTermLlmCasesMain :: IO ()
+waniTermLlmCasesMain = forM_ llmCases $ \(name, query@(DTT.ProofSearchQuery _ _ goal), term) -> do
+  let setting = QT.defaultProofSearchSetting
+        { QT.maxDepth = Just 9, QT.maxTime = Just 30000, QT.logicSystem = Just QT.Intuitionistic }
+  putStrLn name
+  putStrLn $ "  goal: " ++ TL.unpack (IText.toText goal)
+  putStrLn $ "  term: " ++ TL.unpack (IText.toText term)
+  searched <- timeout (120 * 1000000) (runProveWithTree Nothing setting query)
+  putStrLn $ "  search: " ++ case searched of
+    Nothing -> "timeout (120s)"
+    Just ([], t) -> printf "not proved (%.3fs)" (realToFrac t :: Double)
+    Just (_, t) -> printf "proved (%.3fs)" (realToFrac t :: Double)
+  performMajorGC
+  start <- getCurrentTime
+  built <- try $ timeout (60 * 1000000) $ do
+             ts <- Prove.proveWithTerm setting query term
+             evaluate (length ts) >> return ts
+  end <- getCurrentTime
+  let buildTime = realToFrac (diffUTCTime end start) :: Double
+  putStrLn $ "  with term: " ++ case built of
+    Left (e :: SomeException) -> "error: " ++ show e
+    Right Nothing -> "timeout (60s)"
+    Right (Just []) -> printf "no tree (%.3fs)" buildTime
+    Right (Just ts) -> printf "%d tree(s) (%.3fs)" (length ts) buildTime
+  case built of
+    Right (Just (t:_)) -> putStrLn $ "  rules: " ++ show (preorderRules t)
+    _ -> return ()
+  typeChecked <- typeCheckProof query term
+  putStrLn $ "  type check: " ++ typeChecked
+
 main :: IO ()
 main = do
   rawArgs <- getArgs
@@ -1119,6 +1230,7 @@ main = do
     ("--prove-all":rest) -> proveAllMain rest
     ("--wani-term-roundtrip":rest) -> waniTermRoundtripMain rest
     ["--wani-term-cases"] -> waniTermCasesMain
+    ["--wani-term-llm-cases"] -> waniTermLlmCasesMain
     _ -> trainAndEvaluate rawArgs
 
 trainAndEvaluate :: [String] -> IO ()
