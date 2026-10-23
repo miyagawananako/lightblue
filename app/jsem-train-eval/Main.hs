@@ -998,11 +998,127 @@ proveAllMain args = case args of
     , "Each search is stopped after " ++ show proveAllCapSeconds ++ " s and recorded as TIMEOUT."
     ]
 
+-- ============================================
+-- --wani-term-roundtrip: does Wani rebuild its own proof from the term?
+-- ============================================
+
+preorderRules :: I.Tree QT.DTTrule DTT.Judgment -> [QT.DTTrule]
+preorderRules t = I.ruleName t : concatMap preorderRules (I.daughters t)
+
+-- | Feeds the term of a proof Wani found back to it, and reports whether the
+-- same tree comes out.
+rebuildFromTerm :: QT.ProofSearchSetting -> DTT.ProofSearchQuery -> I.Tree QT.DTTrule DTT.Judgment
+                -> IO (String, [I.Tree QT.DTTrule DTT.Judgment], Double)
+rebuildFromTerm setting query original = do
+  let term = DTT.trm (I.node original)
+  performMajorGC
+  start <- getCurrentTime
+  r <- try $ timeout (60 * 1000000) $ do
+         ts <- Prove.proveWithTerm setting query term
+         evaluate (length ts) >> return ts
+  end <- getCurrentTime
+  let (outcome, rebuilt) = case r of
+        Left (e :: SomeException) -> ("error: " ++ show e, [])
+        Right Nothing -> ("timeout", [])
+        Right (Just ts)
+          | original `elem` ts -> ("same", ts)
+          | null ts -> ("no tree", ts)
+          | otherwise -> ("different", ts)
+  return (outcome, rebuilt, realToFrac (diffUTCTime end start))
+
+-- | One small problem per proof construct; JSeM's proofs use few of them.
+roundtripCases :: [(String, Maybe QT.LogicSystem, DTT.ProofSearchQuery)]
+roundtripCases =
+  [ ("impl-id",      intu, query [] (DTT.Pi p p))
+  , ("modus-ponens", intu, query [DTT.Pi p q, p] q)
+  , ("neg-intro",    intu, query [p] (neg (neg p)))
+  , ("contra",       intu, query [neg p, p] DTT.Bot)
+  , ("neg-hyp",      intu, query [neg p] (neg p))
+  , ("efq",          intu, query [DTT.Bot] q)
+  , ("efq-contra",   intu, query [neg p, p] q)
+  , ("dne",          Just QT.Classical, query [] (DTT.Pi (neg (neg p)) p))
+  , ("conj",         intu, query [p, q] (DTT.Sigma p q))
+  , ("conj-swap",    intu, query [DTT.Sigma p q] (DTT.Sigma q p))
+  , ("forall-inst",  intu, query [DTT.Pi DTT.Entity (bigP (DTT.Var 0))] (bigP a))
+  , ("exists-intro", intu, query [bigP a] (DTT.Sigma DTT.Entity (bigP (DTT.Var 0))))
+    -- The goal is not the function's result itself, so the proof has to take it
+    -- apart: (π1((0 a)),(π2((0 a)),())).
+  , ("proj-of-app",  intu, query [DTT.Pi DTT.Entity (DTT.Sigma DTT.Entity (bigQ (DTT.Var 0)))]
+                                 (DTT.Sigma DTT.Entity (DTT.Sigma (bigQ (DTT.Var 0)) DTT.Top)))
+  , ("disj-intro",   intu, query [p] (DTT.Disj p q))
+  , ("disj-elim",    intu, query [DTT.Pi q r, DTT.Pi p r, DTT.Disj p q] r)
+  , ("eq-refl",      intu, query [] (DTT.Eq DTT.Entity a a))
+  , ("eq-subst",     intu, query [DTT.Eq DTT.Entity a b, bigP a] (bigP b))
+  , ("top",          intu, query [] DTT.Top)
+  ]
+  where
+    intu = Just QT.Intuitionistic
+    sig = [ ("p", DTT.Type), ("q", DTT.Type), ("r", DTT.Type)
+          , ("P", DTT.Pi DTT.Entity DTT.Type), ("Q", DTT.Pi DTT.Entity DTT.Type)
+          , ("a", DTT.Entity), ("b", DTT.Entity) ]
+    query = DTT.ProofSearchQuery sig
+    p = DTT.Con "p"
+    q = DTT.Con "q"
+    r = DTT.Con "r"
+    a = DTT.Con "a"
+    b = DTT.Con "b"
+    neg t = DTT.Pi t DTT.Bot
+    bigP = DTT.App (DTT.Con "P")
+    bigQ = DTT.App (DTT.Con "Q")
+
+waniTermCasesMain :: IO ()
+waniTermCasesMain = forM_ roundtripCases $ \(name, logic, query) -> do
+  let setting = QT.defaultProofSearchSetting
+        { QT.maxDepth = Just 9, QT.maxTime = Just 30000, QT.logicSystem = logic }
+  putStr (printf "%-13s " name :: String)
+  (trees, searchTime) <- runProveWithTree Nothing setting query
+  case trees of
+    [] -> putStrLn $ printf "not proved (search %.3fs)" (realToFrac searchTime :: Double)
+    (original:_) -> do
+      let term = DTT.trm (I.node original)
+      (outcome, rebuilt, rebuildTime) <- rebuildFromTerm setting query original
+      typeChecked <- typeCheckProof query term
+      putStrLn $ printf "search %.3fs, rebuild %.3fs: %s, type check: %s"
+        (realToFrac searchTime :: Double) rebuildTime outcome typeChecked
+      putStrLn $ "  term:     " ++ TL.unpack (IText.toText term)
+      putStrLn $ "  original: " ++ show (preorderRules original)
+      unless (outcome == "same") $
+        forM_ (take 1 rebuilt) $ \t -> putStrLn $ "  rebuilt:  " ++ show (preorderRules t)
+
+waniTermRoundtripMain :: [String] -> IO ()
+waniTermRoundtripMain args = case args of
+  [jsemDataPath, depthStr, timeStr, idsStr] -> do
+    let ids = Set.fromList (List.splitOn "," idsStr)
+        setting = QT.defaultProofSearchSetting { QT.maxDepth = Just (read depthStr), QT.maxTime = Just (read timeStr) }
+    problems <- filter (\p -> jspJsemId p `Set.member` ids && not (null (jspInferenceQuery p)))
+                  <$> loadJSeMProblemsFromFile jsemDataPath
+    putStrLn $ "Problems: " ++ show (length problems)
+    outcomes <- forM problems $ \problem -> forM (jspInferenceQuery problem) $ \query -> do
+      putStr $ "[" ++ jspJsemId problem ++ "] "
+      (trees, searchTime) <- runProveWithTree Nothing setting query
+      case trees of
+        [] -> putStrLn "not proved" >> return "not proved"
+        (original:_) -> do
+          let term = DTT.trm (I.node original)
+          (outcome, rebuilt, rebuildTime) <- rebuildFromTerm setting query original
+          putStrLn $ printf "search %.3fs, with term %.3fs: %s" (realToFrac searchTime :: Double) rebuildTime outcome
+          unless (outcome == "same") $ do
+            putStrLn $ "  term:     " ++ TL.unpack (IText.toText term)
+            putStrLn $ "  original: " ++ show (preorderRules original)
+            forM_ (take 1 rebuilt) $ \t -> putStrLn $ "  rebuilt:  " ++ show (preorderRules t)
+          return (takeWhile (/= ':') outcome)
+    putStrLn ""
+    forM_ (Map.toList (Map.fromListWith (+) [(o, 1 :: Int) | Just o <- outcomes])) $ \(o, n) ->
+      putStrLn $ o ++ ": " ++ show n
+  _ -> error "Usage: jsem-train-eval-exe --wani-term-roundtrip jsemDataPath maxDepth maxTime id1,id2,..."
+
 main :: IO ()
 main = do
   rawArgs <- getArgs
   case rawArgs of
     ("--prove-all":rest) -> proveAllMain rest
+    ("--wani-term-roundtrip":rest) -> waniTermRoundtripMain rest
+    ["--wani-term-cases"] -> waniTermCasesMain
     _ -> trainAndEvaluate rawArgs
 
 trainAndEvaluate :: [String] -> IO ()
