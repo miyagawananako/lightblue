@@ -18,7 +18,7 @@
 
 module Main (main) where
 
-import Control.Monad (forM, forM_, unless, when)
+import Control.Monad (forM, forM_, join, unless, when)
 import Control.DeepSeq (rnf)
 import Data.Char (isAlphaNum)
 import Control.Exception (evaluate, try, SomeException)
@@ -47,7 +47,7 @@ import Text.Printf (printf)
 import qualified ListT
 import qualified Interface.Tree as I
 import qualified Interface.Text as IText
-import Data.Maybe (mapMaybe, catMaybes)
+import Data.Maybe (mapMaybe, catMaybes, fromMaybe)
 import Data.IORef (newIORef, readIORef, modifyIORef')
 import System.IO.Unsafe (unsafePerformIO)
 
@@ -58,6 +58,7 @@ import qualified DTS.Prover.Wani.Prove as Prove
 import qualified DTS.Prover.Wani.WaniBase as WB
 import qualified DTS.Prover.Wani.SearchLog as SL
 import qualified DTS.DTTdeBruijn as DdB
+import qualified DTS.DTTwithName as N
 import qualified DTS.UDTTdeBruijn as UDTT
 import qualified DTS.TypeChecker as TC
 import qualified Data.Aeson as Aeson
@@ -1194,9 +1195,13 @@ llmCases =
     member a b = apps (DTT.Con "a_member_of") [a, b]
 
 waniTermLlmCasesMain :: IO ()
-waniTermLlmCasesMain = forM_ llmCases $ \(name, query@(DTT.ProofSearchQuery _ _ goal), term) -> do
+waniTermLlmCasesMain = forM_ llmCases (runLlmCase QT.Intuitionistic 9)
+
+runLlmCase :: QT.LogicSystem -> Int -> (String, DTT.ProofSearchQuery, DTT.Preterm) -> IO ()
+runLlmCase logic buildDepth (name, query@(DTT.ProofSearchQuery _ _ goal), term) = do
   let setting = QT.defaultProofSearchSetting
-        { QT.maxDepth = Just 9, QT.maxTime = Just 30000, QT.logicSystem = Just QT.Intuitionistic }
+        { QT.maxDepth = Just 9, QT.maxTime = Just 30000, QT.logicSystem = Just logic }
+      buildSetting = setting { QT.maxDepth = Just buildDepth }
   putStrLn name
   putStrLn $ "  goal: " ++ TL.unpack (IText.toText goal)
   putStrLn $ "  term: " ++ TL.unpack (IText.toText term)
@@ -1208,7 +1213,7 @@ waniTermLlmCasesMain = forM_ llmCases $ \(name, query@(DTT.ProofSearchQuery _ _ 
   performMajorGC
   start <- getCurrentTime
   built <- try $ timeout (60 * 1000000) $ do
-             ts <- Prove.proveWithTerm setting query term
+             ts <- Prove.proveWithTerm buildSetting query term
              evaluate (length ts) >> return ts
   end <- getCurrentTime
   let buildTime = realToFrac (diffUTCTime end start) :: Double
@@ -1218,10 +1223,323 @@ waniTermLlmCasesMain = forM_ llmCases $ \(name, query@(DTT.ProofSearchQuery _ _ 
     Right (Just []) -> printf "no tree (%.3fs)" buildTime
     Right (Just ts) -> printf "%d tree(s) (%.3fs)" (length ts) buildTime
   case built of
-    Right (Just (t:_)) -> putStrLn $ "  rules: " ++ show (preorderRules t)
+    Right (Just (t:_)) -> do
+      putStrLn $ "  rules: " ++ show (preorderRules t)
+      needed <- minBuildDepth buildSetting query term
+      putStrLn $ printf "  depth: needed %s, tree height %d, term depth %d" (maybe "?" show needed) (treeHeight t) (termDepth term)
     _ -> return ()
   typeChecked <- typeCheckProof query term
   putStrLn $ "  type check: " ++ typeChecked
+
+-- | The smallest depth limit at which Wani builds the tree; proveWithTerm
+-- deepens on its own but does not say where it succeeded.
+minBuildDepth :: QT.ProofSearchSetting -> DTT.ProofSearchQuery -> DTT.Preterm -> IO (Maybe Int)
+minBuildDepth setting query term = fmap join $ timeout (60 * 1000000) $ go 1
+  where
+    limit = fromMaybe 9 (QT.maxDepth setting)
+    go d
+      | d > limit = return Nothing
+      | otherwise = do
+          ts <- Prove.proveWithTerm setting { QT.maxDepth = Just d } query term
+          if null ts then go (d + 1) else return (Just d)
+
+treeHeight :: I.Tree QT.DTTrule DTT.Judgment -> Int
+treeHeight t = 1 + maximum (0 : map treeHeight (I.daughters t))
+
+termDepth :: DTT.Preterm -> Int
+termDepth t = 1 + maximum (0 : map termDepth (subterms t))
+  where
+    subterms u = case u of
+      DTT.Pi a b         -> [a, b]
+      DTT.Lam m          -> [m]
+      DTT.App m n        -> [m, n]
+      DTT.Not m          -> [m]
+      DTT.Sigma a b      -> [a, b]
+      DTT.Pair m n       -> [m, n]
+      DTT.Proj _ m       -> [m]
+      DTT.Disj a b       -> [a, b]
+      DTT.Iota _ m       -> [m]
+      DTT.Unpack p l m n -> [p, l, m, n]
+      DTT.Eq a m n       -> [a, m, n]
+      DTT.Refl a m       -> [a, m]
+      DTT.Idpeel p e r   -> [p, e, r]
+      _                  -> []
+
+-- ============================================
+-- --wani-term-llm-sample: the same check on 30 TPTP problems sampled at random
+-- ============================================
+
+-- | Problems sampled (seed 20261023) from the TPTP theorems plain Wani did not
+-- solve and Convert.hs translates correctly, written by Claude with named
+-- variables. ∨ is ¬(¬A ∧ ¬B), as in Convert.hs. "dom" is an entity, since TPTP
+-- assumes a non-empty domain and DTT does not. Classical mode has no efq, so
+-- classical proofs get ⊥-elimination from dne.
+llmSampleCases :: [(String, QT.LogicSystem, [(DTT.ConName, N.Preterm)], [(String, N.Preterm)], N.Preterm, Maybe N.Preterm)]
+llmSampleCases =
+  [ ( "SYN047+1", classical, props ["p", "q", "r", "s"], []
+    , iff (imp (conj (c "p") (imp (c "q") (c "r"))) (c "s"))
+          (conj (disj (neg (c "p")) (disj (c "q") (c "s"))) (disj (neg (c "p")) (disj (neg (c "r")) (c "s"))))
+    , Just $
+        let nnp = lam "np" (N.App (v "np") (p1 (v "x")))
+            noq = lam "hq" (N.App (p2 (v "e")) (N.Pair nnp (lam "k2" (N.App (v "k2") (N.Pair (lam "nr" (N.App (v "nr") (N.App (p2 (v "x")) (v "hq")))) (v "ns"))))))
+        in N.Pair
+             (lam "f" (N.Pair
+                (lam "u" (N.App (p1 (v "u")) (lam "hp" (N.App (p2 (v "u")) (lam "w" (N.App (p2 (v "w")) (N.App (v "f") (N.Pair (v "hp") (lam "hq" (absurd (N.App (p1 (v "w")) (v "hq"))))))))))))
+                (lam "u" (N.App (p1 (v "u")) (lam "hp" (N.App (p2 (v "u")) (lam "w" (N.App (p1 (v "w")) (lam "hr" (N.App (p2 (v "w")) (N.App (v "f") (N.Pair (v "hp") (lam "hq" (v "hr"))))))))))))))
+             (lam "e" (lam "x" (dne (lam "ns" (N.App (p1 (v "e")) (N.Pair nnp (lam "k" (N.App (v "k") (N.Pair noq (v "ns"))))))))))
+    )
+  , ( "SYN050+1", intuitionistic, dom : preds 1 ["big_p", "big_q", "big_r", "big_s"], []
+    , imp (allE ["x", "y"] (exE ["z"] (allE ["w"] (imp (conj (a1 "big_p" "x") (a1 "big_q" "y")) (conj (a1 "big_r" "z") (a1 "big_s" "w"))))))
+          (exE ["x1", "y1"] (imp (conj (a1 "big_p" "x1") (a1 "big_q" "y1")) (exE ["z1"] (a1 "big_r" "z1"))))
+    , Just $
+        let hdd = apps (v "h") [c "dom", c "dom"]
+        in lam "h" (N.Pair (c "dom") (N.Pair (c "dom") (lam "pq" (N.Pair (p1 hdd) (p1 (apps (p2 hdd) [c "dom", v "pq"]))))))
+    )
+  , ( "SYN051+1", classical, props ["p"] ++ preds 1 ["big_f"]
+    , [ ("a2", exE ["x"] (imp (a1 "big_f" "x") (c "p")))
+      , ("a1", exE ["x"] (imp (c "p") (a1 "big_f" "x"))) ]
+    , exE ["x"] (iff (c "p") (a1 "big_f" "x"))
+    , Just $
+        let np = lam "hp" (N.App (v "k") (N.Pair (p1 (v "a1")) (N.Pair (lam "h" (N.App (p2 (v "a1")) (v "hp"))) (lam "h" (v "hp")))))
+        in dne (lam "k" (N.App (v "k") (N.Pair (p1 (v "a2")) (N.Pair (lam "hp" (absurd (N.App np (v "hp")))) (p2 (v "a2"))))))
+    )
+  , ( "SYN057+1", intuitionistic, preds 1 ["big_f", "big_g", "big_h", "big_i", "big_j"]
+    , [ ("a4", imp (exE ["x"] (conj (a1 "big_h" "x") (neg (a1 "big_g" "x")))) (allE ["x1"] (imp (a1 "big_i" "x1") (neg (a1 "big_h" "x1")))))
+      , ("a3", allE ["x"] (imp (conj (a1 "big_j" "x") (a1 "big_i" "x")) (a1 "big_f" "x")))
+      , ("a2", allE ["x"] (imp (a1 "big_f" "x") (a1 "big_h" "x")))
+      , ("a1", exE ["x"] (conj (a1 "big_f" "x") (neg (a1 "big_g" "x")))) ]
+    , allE ["x"] (imp (a1 "big_j" "x") (neg (a1 "big_i" "x")))
+    , Just $
+        let x0 = p1 (v "a1")
+            h0 = apps (v "a2") [x0, p1 (p2 (v "a1"))]
+            hx = apps (v "a2") [v "x", apps (v "a3") [v "x", N.Pair (v "j") (v "i")]]
+        in lams ["x", "j", "i"] (apps (v "a4") [N.Pair x0 (N.Pair h0 (p2 (p2 (v "a1")))), v "x", v "i", hx])
+    )
+  , ( "SYN068+1", intuitionistic, preds 1 ["big_f", "big_g", "big_j"] ++ preds 2 ["big_h"]
+    , [ ("a2", exE ["x"] (conj (a1 "big_j" "x") (allE ["y"] (imp (a1 "big_g" "y") (a2 "big_h" "x" "y")))))
+      , ("a1", allE ["x"] (imp (a1 "big_f" "x") (conj (exE ["y"] (conj (a1 "big_g" "y") (a2 "big_h" "x" "y")))
+                                                     (exE ["y1"] (conj (a1 "big_g" "y1") (neg (a2 "big_h" "x" "y1"))))))) ]
+    , exE ["x"] (conj (a1 "big_j" "x") (neg (a1 "big_f" "x")))
+    , Just $
+        let x0 = p1 (v "a2")
+            e = p2 (apps (v "a1") [x0, v "f"])
+        in N.Pair x0 (N.Pair (p1 (p2 (v "a2"))) (lam "f" (N.App (p2 (p2 e)) (apps (p2 (p2 (v "a2"))) [p1 e, p1 (p2 e)]))))
+    )
+  , ( "SYN323+1", intuitionistic, dom : preds 2 ["big_f", "big_g"], []
+    , exE ["y"] (imp (allE ["x"] (imp (imp (a2 "big_f" "x" "y") (a2 "big_f" "y" "x")) (a2 "big_g" "x" "y")))
+                     (neg (allE ["x"] (imp (imp (a2 "big_f" "x" "y") (a2 "big_f" "y" "x")) (neg (a2 "big_g" "x" "y"))))))
+    , Just $ N.Pair (c "dom") (lam "h1" (lam "h2" (apps (v "h2") [c "dom", idf, apps (v "h1") [c "dom", idf]])))
+    )
+  , ( "SYN325+1", classical, dom : preds 2 ["big_f"] ++ preds 1 ["big_g"], []
+    , exE ["x"] (allE ["y"] (phi325 "x" "y"))
+    , Just $
+        let l1 = lams ["x", "ngx", "nfx"] (N.App (v "k") (N.Pair (v "x") (lams ["y", "h"]
+                   (absurd (N.App (v "ngx") (p2 (N.App (v "h") (lam "f" (absurd (N.App (v "nfx") (v "f")))))))))))
+            nngx = lams ["x2", "ngx2"] (N.App (v "k") (N.Pair (v "x2") (lams ["y2", "h2"]
+                     (dne (lam "ng" (N.App (v "ngx2") (p2 (N.App (v "h2") (lam "w" (dne (apps l1 [v "y2", v "ng"])))))))))))
+        in dne (lam "k" (N.App (v "k") (N.Pair (c "dom") (lams ["y", "h"] (dne (N.App nngx (v "y")))))))
+    )
+  , ( "SYN331+1", classical, dom : preds 2 ["big_f"], []
+    , exE ["x", "y"] (allE ["z"] (phi331 (v "x") (v "y") (v "z")))
+    , Just $
+        let l1 = lams ["w", "nfw"] (N.App (v "k") (N.Pair (v "w") (N.Pair (v "w") (lams ["z", "a", "b", "cc", "e"]
+                   (lam "u0" (N.App (v "e") (N.Pair (v "nfw") (lam "fzz" (N.App (v "nfw") (N.App (p2 (v "cc")) (v "fzz")))))))))))
+            phidd = lams ["z", "a", "b", "cc", "e"] (lam "u" (N.App (v "k") (N.Pair (v "z") (N.Pair (c "dom") (lams ["z1", "a1", "b1", "c1", "e1"]
+                      (lam "u1" (apps l1 [v "z1", lam "f" (N.App (p1 (v "u")) (N.App (p2 (v "c1")) (v "f")))])))))))
+        in dne (lam "k" (N.App (v "k") (N.Pair (c "dom") (N.Pair (c "dom") phidd))))
+    )
+  , ( "SYN334+1", classical, preds 2 ["big_f", "big_g"], [], N.Top, Nothing )
+  , ( "SYN336+1", classical, preds 2 ["big_f"], []
+    , allE ["x"] (exE ["y1", "y2"] (allE ["z"] (phi336 (v "x") (v "y1") (v "y2") (v "z"))))
+    , Just $
+        let l = lams ["y", "n"] (N.App (v "k") (N.Pair (v "y") (N.Pair (v "x") (lams ["z2", "a2", "b2", "c2", "e2"] (absurd (N.App (v "n") (v "e2")))))))
+        in lam "x" (dne (lam "k" (N.App (v "k") (N.Pair (v "x") (N.Pair (v "x") (lams ["z", "a", "b", "cc", "e"] (dne (N.App l (v "z")))))))))
+    )
+  , ( "SYN341+1", classical, dom : preds 3 ["big_f"], []
+    , exE ["x1"] (allE ["x2"] (exE ["x3"] (allE ["x4"] (imp (a3 "big_f" "x1" "x2" "x3") (a3 "big_f" "x2" "x3" "x4")))))
+    , Just $
+        dne (lam "k" (N.App (v "k") (N.Pair (c "dom") (lam "a" (dne (lam "n1" (N.App (v "k") (N.Pair (v "a") (lam "b" (dne (lam "n2"
+          (N.App (v "n1") (N.Pair (v "b") (lams ["x4", "f"] (dne (lam "nab"
+            (N.App (v "n2") (N.Pair (v "x4") (lams ["y", "fab"] (absurd (N.App (v "nab") (v "fab"))))))))))))))))))))))
+    )
+  , ( "SYN345+1", classical, preds 3 ["big_f"], [], N.Top, Nothing )
+  , ( "SYN351+1", classical, preds 4 ["big_f"], [], N.Top, Nothing )
+  , ( "SYN352+1", classical, preds 2 ["big_f"], []
+    , allE ["x1", "x2"] (exE ["y1", "y2"] (allE ["z"] (phi352 (v "x1") (v "x2") (v "y1") (v "y2") (v "z"))))
+    , Just $
+        let refl' = N.Pair idf idf
+            l = lams ["w", "fww"] (N.App (v "k") (N.Pair (v "w") (N.Pair (v "w") (lams ["z2", "a2", "b2", "c2"] (N.Pair (v "fww") refl')))))
+        in lams ["x1", "x2"] (dne (lam "k" (N.App (v "k") (N.Pair (v "x2") (N.Pair (v "x2") (lams ["z", "a", "b", "cc"]
+             (absurd (apps l [v "z", N.App (v "cc") (lam "f" refl')]))))))))
+    )
+  , ( "SYN353+1", classical, preds 3 ["big_f"], [], N.Top, Nothing )
+  , ( "SYN359+1", intuitionistic, preds 1 ["big_r"] ++ preds 2 ["big_q"], []
+    , imp (conj (exE ["x"] (a1 "big_r" "x")) (conj (allE ["y"] (imp (a1 "big_r" "y") (exE ["z"] (a2 "big_q" "y" "z"))))
+                                                  (allE ["x", "y"] (imp (a2 "big_q" "x" "y") (a2 "big_q" "x" "x")))))
+          (exE ["x", "y"] (conj (a2 "big_q" "x" "y") (a1 "big_r" "y")))
+    , Just $
+        let x0 = p1 (p1 (v "h"))
+            e = apps (p1 (p2 (v "h"))) [x0, p2 (p1 (v "h"))]
+            q = apps (p2 (p2 (v "h"))) [x0, p1 e, p2 e]
+        in lam "h" (N.Pair x0 (N.Pair x0 (N.Pair q (p2 (p1 (v "h"))))))
+    )
+  , ( "SYN362+1", intuitionistic, preds 1 ["big_p"] ++ preds 2 ["big_r"], []
+    , imp (conj (allE ["y"] (exE ["w"] (a2 "big_r" "y" "w"))) (exE ["z"] (allE ["x"] (imp (a1 "big_p" "x") (neg (a2 "big_r" "z" "x"))))))
+          (exE ["x"] (neg (a1 "big_p" "x")))
+    , Just $
+        let e2 = p2 (v "h")
+            e1 = N.App (p1 (v "h")) (p1 e2)
+        in lam "h" (N.Pair (p1 e1) (lam "p" (apps (p2 e2) [p1 e1, v "p", p2 e1])))
+    )
+  , ( "SYN366+1", intuitionistic, preds 2 ["big_r"], []
+    , imp (conj (allE ["u", "v"] (iff (a2 "big_r" "u" "u") (a2 "big_r" "u" "v"))) (allE ["w", "z"] (iff (a2 "big_r" "w" "w") (a2 "big_r" "z" "w"))))
+          (imp (exE ["x"] (a2 "big_r" "x" "x")) (allE ["y"] (a2 "big_r" "y" "y")))
+    , Just $ lams ["h", "e", "y"] (N.App (p2 (apps (p1 (v "h")) [v "y", p1 (v "e")])) (N.App (p1 (apps (p2 (v "h")) [p1 (v "e"), v "y"])) (p2 (v "e"))))
+    )
+  , ( "SYN379+1", intuitionistic, dom : preds 1 ["big_p"] ++ preds 3 ["big_q"], []
+    , imp (allE ["x"] (a1 "big_p" "x"))
+          (exE ["y"] (imp (allE ["x", "z"] (a3 "big_q" "x" "y" "z")) (neg (allE ["z"] (conj (a1 "big_p" "z") (neg (a3 "big_q" "y" "y" "z")))))))
+    , Just $ lam "hp" (N.Pair (c "dom") (lams ["q", "all"] (N.App (p2 (N.App (v "all") (c "dom"))) (apps (v "q") [c "dom", c "dom"]))))
+    )
+  , ( "SYN392+1", classical, props ["p1", "p2"], []
+    , iff (iff (c "p1") (c "p2")) (conj (disj (c "p2") (neg (c "p1"))) (disj (neg (c "p2")) (c "p1")))
+    , Just $ N.Pair
+        (lam "e" (N.Pair (lam "u" (N.App (p2 (v "u")) (lam "h1" (N.App (p1 (v "u")) (N.App (p1 (v "e")) (v "h1"))))))
+                         (lam "u" (N.App (p1 (v "u")) (lam "h2" (N.App (p2 (v "u")) (N.App (p2 (v "e")) (v "h2"))))))))
+        (lam "d" (N.Pair (lam "h1" (dne (lam "n2" (N.App (p1 (v "d")) (N.Pair (v "n2") (lam "n1" (N.App (v "n1") (v "h1"))))))))
+                         (lam "h2" (dne (lam "n1" (N.App (p2 (v "d")) (N.Pair (lam "n2" (N.App (v "n2") (v "h2"))) (v "n1"))))))))
+    )
+  , ( "SYN410+1", intuitionistic, dom : preds 2 ["f"], []
+    , imp (allE ["x", "y"] (a2 "f" "x" "y")) (exE ["u", "v"] (a2 "f" "u" "v"))
+    , Just $ lam "h" (N.Pair (c "dom") (N.Pair (c "dom") (apps (v "h") [c "dom", c "dom"])))
+    )
+  , ( "SYN412+1", intuitionistic, preds 2 ["f"], []
+    , neg (exE ["x"] (allE ["y"] (iff (a2 "f" "x" "y") (neg (a2 "f" "x" "x")))))
+    , Just $
+        let i = N.App (p2 (v "e")) (p1 (v "e"))
+            nf = lam "h" (apps (p1 i) [v "h", v "h"])
+        in lam "e" (N.App nf (N.App (p2 i) nf))
+    )
+  , ( "SYN415+1", intuitionistic, preds 1 ["f"], []
+    , iff (conj (exE ["x"] (a1 "f" "x")) (allE ["y", "z"] (imp (conj (a1 "f" "y") (a1 "f" "z")) (eqE (v "y") (v "z")))))
+          (exE ["u"] (conj (a1 "f" "u") (allE ["v"] (imp (a1 "f" "v") (eqE (v "u") (v "v"))))))
+    , Just $
+        let x0 = p1 (p1 (v "h"))
+            motive = lams ["m", "n", "eq"] (imp (eqE (v "m") (v "z")) (eqE (v "n") (v "z")))
+        in N.Pair
+             (lam "h" (N.Pair x0 (N.Pair (p2 (p1 (v "h"))) (lams ["v", "fv"] (apps (p2 (v "h")) [x0, v "v", N.Pair (p2 (p1 (v "h"))) (v "fv")])))))
+             (lam "h" (N.Pair (N.Pair (p1 (v "h")) (p1 (p2 (v "h"))))
+                (lams ["y", "z", "p"] (N.App (N.Idpeel motive (apps (p2 (p2 (v "h"))) [v "y", p1 (v "p")]) (lams ["a", "q"] (v "q")))
+                                             (apps (p2 (p2 (v "h"))) [v "z", p2 (v "p")])))))
+    )
+  , ( "SYN726+1", classical, preds 2 ["p", "q"], []
+    , disj (imp (conj (trans2 "p") (conj (trans2 "q") (conj (allE ["x", "y"] (imp (a2 "q" "x" "y") (a2 "q" "y" "x")))
+                                                                 (allE ["x", "y"] (disj (a2 "p" "x" "y") (a2 "q" "x" "y"))))))
+                (allE ["x", "y"] (a2 "p" "x" "y")))
+           (allE ["x", "y"] (a2 "q" "x" "y"))
+    , Just $
+        let pt = p1 (v "hh")
+            qt = p1 (p2 (v "hh"))
+            qs = p1 (p2 (p2 (v "hh")))
+            pq = p2 (p2 (p2 (v "hh")))
+            notqToP s t n = dne (lam "np0" (N.App (apps pq [s, t]) (N.Pair (v "np0") n)))
+            a = v "a"
+            b = v "b"
+            x = v "x"
+            y = v "y"
+            qxy = dne (lam "n0" (N.App (apps pq [x, y]) (N.Pair (v "np") (v "n0"))))
+            qxa = dne (lam "nqxa" (N.App (v "np") (apps pt [x, a, y, N.Pair (notqToP x a (v "nqxa"))
+                    (notqToP a y (lam "qay" (N.App (v "nqxa") (apps qt [x, y, a, N.Pair qxy (v "qay")]))))])))
+            qax = apps qs [x, a, qxa]
+            pxb = notqToP x b (lam "qxb" (N.App (v "nq") (apps qt [a, x, b, N.Pair qax (v "qxb")])))
+            pby = notqToP b y (lam "qby" (N.App (v "nq") (apps qt [a, x, b, N.Pair qax (apps qt [x, y, b, N.Pair qxy (apps qs [b, y, v "qby"])])])))
+            pxy = dne (lam "np" (N.App (v "np") (apps pt [x, b, y, N.Pair pxb pby])))
+        in lam "u" (N.App (p2 (v "u")) (lams ["a", "b"] (dne (lam "nq" (N.App (p1 (v "u")) (lams ["hh", "x", "y"] pxy))))))
+    )
+  , ( "SYN928+1", intuitionistic, dom : preds 1 ["p"], []
+    , imp (allE ["x"] (a1 "p" "x")) (exE ["x"] (a1 "p" "x"))
+    , Just $ lam "h" (N.Pair (c "dom") (N.App (v "h") (c "dom")))
+    )
+  , ( "SYN950+1", classical, preds 1 ["p", "q"], [], goal950 "y", Just term950 )
+  , ( "SYN954+1", classical, preds 1 ["p", "q"], [], goal950 "z", Just term950 )
+  , ( "SYN965+1", classical, dom : preds 2 ["p"], []
+    , exE ["z"] (allE ["x"] (exE ["y"] (conj (imp (a2 "p" "y" "x") (exE ["w"] (a2 "p" "w" "y")))
+                                              (imp (conj (a2 "p" "z" "y") (a2 "p" "y" "z")) (a2 "p" "y" "x")))))
+    , Just $ N.Pair (c "dom") (lam "x" (dne (lam "k" (N.App (v "k") (N.Pair (v "x") (N.Pair (lam "h" (N.Pair (v "x") (v "h")))
+               (lam "cc" (absurd (N.App (v "k") (N.Pair (c "dom") (N.Pair (lam "h2" (N.Pair (v "x") (p2 (v "cc")))) (lam "e" (p1 (v "cc"))))))))))))))
+    )
+  , ( "SYN967+1", classical, preds 1 ["p", "q"], [], goal950 "y", Just term950 )
+  , ( "SYN977+1", intuitionistic, props ["a", "b"], []
+    , disj (iff (c "a") (c "b")) (disj (c "a") (c "b"))
+    , Just $ lam "u" (N.App (p2 (v "u")) (lam "w" (N.App (p1 (v "u")) (N.Pair (lam "ha" (efq (N.App (p1 (v "w")) (v "ha"))))
+                                                                             (lam "hb" (efq (N.App (p2 (v "w")) (v "hb"))))))))
+    )
+  ]
+  where
+    classical = QT.Classical
+    intuitionistic = QT.Intuitionistic
+    vn = llmVarName
+    anon = N.VarName '_' 0
+    v = N.Var . vn
+    c = N.Con . TL.pack
+    lam s = N.Lam (vn s)
+    lams ss b = foldr lam b ss
+    apps = foldl N.App
+    p1 = N.Proj N.Fst
+    p2 = N.Proj N.Snd
+    idf = lam "t" (v "t")
+    allE ss b = foldr (\s -> N.Pi (vn s) N.Entity) b ss
+    exE ss b = foldr (\s -> N.Sigma (vn s) N.Entity) b ss
+    imp = N.Pi anon
+    conj = N.Sigma anon
+    neg a = imp a N.Bot
+    disj a b = neg (conj (neg a) (neg b))
+    iff a b = conj (imp a b) (imp b a)
+    eqE = N.Eq N.Entity
+    dne = N.App (c " dne ")
+    efq = N.App (c " efq ")
+    absurd t = dne (lam "absurd" t)
+    a1 f x = N.App (c f) (v x)
+    a2 f x y = apps (c f) [v x, v y]
+    a3 f x y z = apps (c f) [v x, v y, v z]
+    f2 x y = apps (c "big_f") [x, y]
+    props = map (\n -> (TL.pack n, N.Type))
+    preds k = map (\n -> (TL.pack n, foldr (\_ t -> N.Pi anon N.Entity t) N.Type [1 .. k :: Int]))
+    dom = (TL.pack "dom", N.Entity)
+    trans2 r = allE ["x", "y", "z"] (imp (conj (a2 r "x" "y") (a2 r "y" "z")) (a2 r "x" "z"))
+    phi325 x y = imp (imp (imp (a2 "big_f" x x) (a2 "big_f" y y)) (conj (a2 "big_f" x y) (a1 "big_g" x))) (a1 "big_g" y)
+    phi331 x y z = imp (f2 x z) (imp (f2 y z) (imp (iff (f2 x y) (f2 z z)) (imp (disj (f2 y x) (f2 z z)) (disj (f2 z x) (f2 z y)))))
+    phi336 x y1 y2 z = imp (f2 x z) (imp (f2 y1 z) (imp (f2 y2 z) (imp (f2 y1 x) (f2 z y2))))
+    phi352 x1 x2 y1 y2 z = imp (f2 x1 x2) (imp (imp (f2 y1 y2) (disj (f2 x2 z) (f2 y2 z)))
+                             (imp (imp (imp (f2 y1 y2) (iff (f2 x2 z) (f2 y1 z))) (f2 z z)) (conj (f2 y1 y2) (iff (f2 y1 z) (f2 y2 z)))))
+    goal950 bound = allE ["a", "b"] (imp (allE [bound] (imp (a1 "q" bound) (a1 "p" bound)))
+                                         (exE ["x"] (conj (imp (a1 "p" "x") (a1 "p" "a")) (imp (a1 "q" "x") (a1 "p" "b")))))
+    term950 = lams ["a", "b", "h"] (dne (lam "k" (N.App (v "k") (N.Pair (v "a") (N.Pair idf (lam "qa"
+                (absurd (N.App (v "k") (N.Pair (v "b") (N.Pair (lam "w" (apps (v "h") [v "a", v "qa"])) (N.App (v "h") (v "b"))))))))))))
+
+-- | Names become VarName 'v' n, so they never clash with the anonymous binder.
+llmVarName :: String -> N.VarName
+llmVarName s = N.VarName 'v' (foldl (\h ch -> (h * 131 + fromEnum ch) `mod` 1000000007) 7 s)
+
+-- | Converts a case to de Bruijn indices; Nothing if a name is unbound, which
+-- toDeBruijn reports by leaving an error constant in the term.
+llmSampleQuery :: [(DTT.ConName, N.Preterm)] -> [(String, N.Preterm)] -> N.Preterm -> N.Preterm
+               -> Maybe (DTT.ProofSearchQuery, DTT.Preterm)
+llmSampleQuery sig ctx goal term =
+  let names = map (llmVarName . fst) ctx
+      ctx' = zipWith (\i (_, t) -> N.toDeBruijn (drop (i + 1) names) t) [0 ..] ctx
+      sig' = [(n, N.toDeBruijn [] t) | (n, t) <- sig]
+      goal' = N.toDeBruijn names goal
+      term' = N.toDeBruijn names term
+      unbound = any (TL.isPrefixOf (TL.pack "Error in toDeBruijn")) (concatMap termConstants (goal' : term' : ctx' ++ map snd sig'))
+  in if unbound then Nothing else Just (DTT.ProofSearchQuery sig' ctx' goal', term')
+
+waniTermLlmSampleMain :: IO ()
+waniTermLlmSampleMain = forM_ llmSampleCases $ \(name, logic, sig, ctx, goal, mTerm) -> case mTerm of
+  Nothing -> putStrLn (name ++ "\n  no term written")
+  Just term -> case llmSampleQuery sig ctx goal term of
+    Nothing -> putStrLn (name ++ "\n  unbound variable name")
+    Just (query, term') -> runLlmCase logic 15 (name ++ " (" ++ show logic ++ ")", query, term')
 
 main :: IO ()
 main = do
@@ -1231,6 +1549,7 @@ main = do
     ("--wani-term-roundtrip":rest) -> waniTermRoundtripMain rest
     ["--wani-term-cases"] -> waniTermCasesMain
     ["--wani-term-llm-cases"] -> waniTermLlmCasesMain
+    ["--wani-term-llm-sample"] -> waniTermLlmSampleMain
     _ -> trainAndEvaluate rawArgs
 
 trainAndEvaluate :: [String] -> IO ()
