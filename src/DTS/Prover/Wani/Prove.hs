@@ -84,8 +84,8 @@ prove'WithLog mLog psSetting@QT.ProofSearchSetting{..} (DdB.ProofSearchQuery sig
 
 -- | Builds Wani's derivation of a given proof term: the term goes into the
 -- goal, so the rules decompose it instead of searching. Not bounded by time:
--- callers must bound it, since efq and dne still search for their premise
--- (their subgoals carry no term).
+-- callers must bound it, since the depths below the one the term needs can
+-- still take long to fail.
 proveWithTerm :: QT.ProofSearchSetting -> DdB.ProofSearchQuery -> DdB.Preterm -> IO [UDT.Tree QT.DTTrule DdB.Judgment]
 proveWithTerm psSetting (DdB.ProofSearchQuery sig ctx typ) term =
   let setting = (waniSetting Nothing psSetting) { WB.timeLimit = M.Nothing }
