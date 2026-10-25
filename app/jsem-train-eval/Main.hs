@@ -1114,6 +1114,82 @@ waniTermRoundtripMain args = case args of
   _ -> error "Usage: jsem-train-eval-exe --wani-term-roundtrip jsemDataPath maxDepth maxTime id1,id2,..."
 
 -- ============================================
+-- --wani-term-soundness: does Wani reject wrong terms?
+-- ============================================
+
+-- | Wrong terms, each next to a right term for the same goal so that a
+-- rejection is not just a goal Wani cannot build at all. Contexts are newest
+-- first. The axiom case is expected to pass: the pipeline's signature check,
+-- not Wani, has to stop it.
+soundnessCases :: [(String, Maybe QT.LogicSystem, DTT.ProofSearchQuery, Bool, DTT.Preterm)]
+soundnessCases =
+  [ ("var/right",          intu, query [p, neg s] (neg s), True, DTT.Var 1)
+  , ("var/wrong-type",     intu, query [p, neg s] (neg s), False, DTT.Var 0)
+  , ("const/right",        intu, query [p] (DTT.Pi p p), True, DTT.Lam (DTT.Var 0))
+  , ("const/wrong",        intu, query [p] (DTT.Pi p p), False, DTT.Con "s")
+  , ("lam/right-eta",      intu, query [p, DTT.Pi q p] (DTT.Pi p (DTT.Pi q p)), True, DTT.Lam (DTT.Var 2))
+  , ("lam/right",          intu, query [p, DTT.Pi q p] (DTT.Pi p (DTT.Pi q p)), True, DTT.Lam (DTT.Lam (DTT.Var 1)))
+  , ("lam/wrong-count",    intu, query [p, DTT.Pi q p] (DTT.Pi p (DTT.Pi q p)), False, DTT.Lam (DTT.Var 1))
+  , ("pair/right",         intu, query [p, q, r] (DTT.Sigma p q), True, DTT.Pair (DTT.Var 0) (DTT.Var 1))
+  , ("pair/wrong-extra",   intu, query [p, q, r] (DTT.Sigma p q), False, DTT.Pair (DTT.Var 0) (DTT.Pair (DTT.Var 1) (DTT.Var 2)))
+  , ("pair3/right",        intu, query [p, q, r] (DTT.Sigma p (DTT.Sigma q r)), True, DTT.Pair (DTT.Var 0) (DTT.Pair (DTT.Var 1) (DTT.Var 2)))
+  , ("pair3/wrong-short",  intu, query [p, q, r] (DTT.Sigma p (DTT.Sigma q r)), False, DTT.Pair (DTT.Var 0) (DTT.Var 1))
+  , ("app/right",          intu, query [p, q, DTT.Pi p r] r, True, DTT.App (DTT.Var 2) (DTT.Var 0))
+  , ("app/wrong-arg",      intu, query [p, q, DTT.Pi p r] r, False, DTT.App (DTT.Var 2) (DTT.Var 1))
+  , ("app/wrong-function", intu, query [p, q, DTT.Pi p r] r, False, DTT.App (DTT.Var 0) (DTT.Var 1))
+  , ("forall/right",       intu, query [DTT.Pi DTT.Entity (bigP (DTT.Var 0))] (bigP a), True, DTT.App (DTT.Var 0) a)
+  , ("forall/wrong-inst",  intu, query [DTT.Pi DTT.Entity (bigP (DTT.Var 0))] (bigP a), False, DTT.App (DTT.Var 0) b)
+  , ("exists/right",       intu, query [bigP a] (DTT.Sigma DTT.Entity (bigP (DTT.Var 0))), True, DTT.Pair a (DTT.Var 0))
+  , ("exists/wrong-wit",   intu, query [bigP a] (DTT.Sigma DTT.Entity (bigP (DTT.Var 0))), False, DTT.Pair b (DTT.Var 0))
+  , ("proj/right",         intu, query [DTT.Sigma p q] p, True, DTT.Proj DTT.Fst (DTT.Var 0))
+  , ("proj/wrong",         intu, query [DTT.Sigma p q] p, False, DTT.Proj DTT.Snd (DTT.Var 0))
+  , ("inj/right",          intu, query [p] (DTT.Disj p q), True, DTT.Iota DTT.Fst (DTT.Var 0))
+  , ("inj/wrong",          intu, query [p] (DTT.Disj p q), False, DTT.Iota DTT.Snd (DTT.Var 0))
+  , ("unpack/right",       intu, query [DTT.Pi q r, DTT.Pi p r, DTT.Disj p q] r, True, DTT.Unpack (DTT.Var 2) (DTT.Lam r) (DTT.Var 1) (DTT.Var 0))
+  , ("unpack/wrong-cases", intu, query [DTT.Pi q r, DTT.Pi p r, DTT.Disj p q] r, False, DTT.Unpack (DTT.Var 2) (DTT.Lam r) (DTT.Var 0) (DTT.Var 1))
+  , ("efq/right",          intu, query [DTT.Bot, q] p, True, internal " efq " (DTT.Var 0))
+  , ("efq/wrong",          intu, query [DTT.Bot, q] p, False, internal " efq " (DTT.Var 1))
+  , ("dne/right",          clas, query [neg (neg p), q] p, True, internal " dne " (DTT.Var 0))
+  , ("dne/wrong",          clas, query [neg (neg p), q] p, False, internal " dne " (DTT.Var 1))
+  , ("unbound/right",      intu, query [p] p, True, DTT.Var 0)
+  , ("unbound/wrong",      intu, query [p] p, False, DTT.Var 5)
+  , ("axiom/passes",       intu, DTT.ProofSearchQuery (("cheat", p) : sig) [] p, True, DTT.Con "cheat")
+  ]
+  where
+    intu = Just QT.Intuitionistic
+    clas = Just QT.Classical
+    sig = [ ("p", DTT.Type), ("q", DTT.Type), ("r", DTT.Type), ("s", DTT.Type)
+          , ("P", DTT.Pi DTT.Entity DTT.Type), ("a", DTT.Entity), ("b", DTT.Entity) ]
+    query = DTT.ProofSearchQuery sig
+    p = DTT.Con "p"
+    q = DTT.Con "q"
+    r = DTT.Con "r"
+    s = DTT.Con "s"
+    a = DTT.Con "a"
+    b = DTT.Con "b"
+    neg t = DTT.Pi t DTT.Bot
+    bigP = DTT.App (DTT.Con "P")
+    internal name = DTT.App (DTT.Con name)
+
+waniTermSoundnessMain :: IO ()
+waniTermSoundnessMain = do
+  results <- forM soundnessCases $ \(name, logic, query, expectTree, term) -> do
+    let setting = QT.defaultProofSearchSetting
+          { QT.maxDepth = Just 9, QT.maxTime = Just 30000, QT.logicSystem = logic }
+    built <- try $ timeout (60 * 1000000) $ do
+               ts <- Prove.proveWithTerm setting query term
+               evaluate (length ts)
+    typeChecked <- typeCheckProof query term
+    let (outcome, ok) = case built of
+          Left (e :: SomeException) -> ("error: " ++ takeWhile (/= '\n') (show e), False)
+          Right Nothing -> ("timeout", False)
+          Right (Just n) -> (show n ++ " tree(s)", (n > 0) == expectTree)
+    putStrLn $ printf "%-4s %-19s expect %-7s got %-10s type check: %s"
+      (if ok then "ok" else "FAIL" :: String) name (if expectTree then "tree" else "no tree" :: String) outcome typeChecked
+    return ok
+  putStrLn $ printf "\n%d / %d as expected" (length (filter id results)) (length results)
+
+-- ============================================
 -- --wani-term-llm-cases: can Wani build its tree from a term an LLM wrote?
 -- ============================================
 
@@ -1548,6 +1624,7 @@ main = do
     ("--prove-all":rest) -> proveAllMain rest
     ("--wani-term-roundtrip":rest) -> waniTermRoundtripMain rest
     ["--wani-term-cases"] -> waniTermCasesMain
+    ["--wani-term-soundness"] -> waniTermSoundnessMain
     ["--wani-term-llm-cases"] -> waniTermLlmCasesMain
     ["--wani-term-llm-sample"] -> waniTermLlmSampleMain
     _ -> trainAndEvaluate rawArgs
