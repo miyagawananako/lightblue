@@ -1153,13 +1153,33 @@ soundnessCases =
   , ("dne/wrong",          clas, query [neg (neg p), q] p, False, internal " dne " (DTT.Var 1))
   , ("unbound/right",      intu, query [p] p, True, DTT.Var 0)
   , ("unbound/wrong",      intu, query [p] p, False, DTT.Var 5)
+  , ("lam/wrong-body",     intu, query [p, DTT.Pi q p] (DTT.Pi p (DTT.Pi q p)), False, DTT.Lam (DTT.Lam (DTT.Var 0)))
+  , ("forall-i/right",     intu, query [] (DTT.Pi DTT.Entity (DTT.Pi (bigP (DTT.Var 0)) (bigP (DTT.Var 1)))), True, DTT.Lam (DTT.Lam (DTT.Var 0)))
+  , ("forall-i/wrong",     intu, query [] (DTT.Pi DTT.Entity (DTT.Pi (bigP (DTT.Var 0)) (bigP (DTT.Var 1)))), False, DTT.Lam (DTT.Lam (DTT.Var 1)))
+  , ("pair/right-eta",     intu, query [p, DTT.Sigma q r] (DTT.Sigma p (DTT.Sigma q r)), True, DTT.Pair (DTT.Var 0) (DTT.Var 1))
+  , ("compound/right",     intu, query [qOfApp] goalOfApp, True, DTT.Pair (DTT.Proj DTT.Fst fa) (DTT.Pair (DTT.Proj DTT.Snd fa) DTT.Unit))
+  , ("compound/wrong",     intu, query [qOfApp] goalOfApp, False, DTT.Pair (DTT.Proj DTT.Fst fa) (DTT.Pair (DTT.Proj DTT.Fst fa) DTT.Unit))
+  , ("unpack/right-ctx2",  intu, query [DTT.Pi q r, DTT.Pi p r, DTT.Disj p q, DTT.Disj q p] r, True, DTT.Unpack (DTT.Var 2) (DTT.Lam r) (DTT.Var 1) (DTT.Var 0))
+  , ("unpack/wrong-disj",  intu, query [DTT.Pi q r, DTT.Pi p r, DTT.Disj p q, DTT.Disj q p] r, False, DTT.Unpack (DTT.Var 3) (DTT.Lam r) (DTT.Var 1) (DTT.Var 0))
+  , ("unpack/wrong-motive", intu, query [DTT.Pi q r, DTT.Pi p r, DTT.Disj p q] r, False, DTT.Unpack (DTT.Var 2) (DTT.Lam q) (DTT.Var 1) (DTT.Var 0))
+  , ("top/right",          intu, query [p] DTT.Top, True, DTT.Unit)
+  , ("top/wrong",          intu, query [p] DTT.Top, False, DTT.Var 0)
+  , ("dne/wrong-form",     clas, query [neg (neg p), q] p, False, DTT.Var 0)
+  , ("eq-refl/right",      intu, query [] (DTT.Eq DTT.Entity a a), True, eqIntro a)
+  , ("eq-refl/wrong",      intu, query [] (DTT.Eq DTT.Entity a a), False, eqIntro b)
+  , ("eq-subst/right",     intu, query [DTT.Eq DTT.Entity a b, bigP a] (bigP b), True, eqSubst b)
+  , ("eq-subst/wrong",     intu, query [DTT.Eq DTT.Entity a b, bigP a] (bigP b), False, eqSubst a)
+  , ("form/right",         intu, query [] DTT.Type, True, bigP a)
+  , ("form/wrong-arg",     intu, query [] DTT.Type, False, bigP p)
+  , ("form/wrong-function", intu, query [] DTT.Type, False, DTT.App p a)
   , ("axiom/passes",       intu, DTT.ProofSearchQuery (("cheat", p) : sig) [] p, True, DTT.Con "cheat")
   ]
   where
     intu = Just QT.Intuitionistic
     clas = Just QT.Classical
     sig = [ ("p", DTT.Type), ("q", DTT.Type), ("r", DTT.Type), ("s", DTT.Type)
-          , ("P", DTT.Pi DTT.Entity DTT.Type), ("a", DTT.Entity), ("b", DTT.Entity) ]
+          , ("P", DTT.Pi DTT.Entity DTT.Type), ("Q", DTT.Pi DTT.Entity DTT.Type)
+          , ("a", DTT.Entity), ("b", DTT.Entity) ]
     query = DTT.ProofSearchQuery sig
     p = DTT.Con "p"
     q = DTT.Con "q"
@@ -1170,6 +1190,15 @@ soundnessCases =
     neg t = DTT.Pi t DTT.Bot
     bigP = DTT.App (DTT.Con "P")
     internal name = DTT.App (DTT.Con name)
+    -- proj-of-app of --wani-term-cases: the term needs a compound function.
+    qOfApp = DTT.Pi DTT.Entity (DTT.Sigma DTT.Entity (DTT.App (DTT.Con "Q") (DTT.Var 0)))
+    goalOfApp = DTT.Sigma DTT.Entity (DTT.Sigma (DTT.App (DTT.Con "Q") (DTT.Var 0)) DTT.Top)
+    fa = DTT.App (DTT.Var 0) a
+    -- The terms Wani's own proofs use for eq-refl and eq-subst of --wani-term-cases;
+    -- eqSubst a claims P a rather than P b.
+    eqIntro = DTT.App (DTT.App (DTT.Con "forwardEqIntro") DTT.Entity)
+    eqSubst x = foldl DTT.App (DTT.Con "eqElim") [DTT.Var 1, x,
+                  foldl DTT.App (DTT.Con "eqElim") [DTT.Con "forwardEqIntro", DTT.Entity, b, b, eqIntro b, a, DTT.Var 0]]
 
 waniTermSoundnessMain :: IO ()
 waniTermSoundnessMain = do
