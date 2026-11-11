@@ -61,6 +61,7 @@ import qualified DTS.DTTdeBruijn as DdB
 import qualified DTS.DTTwithName as N
 import qualified DTS.UDTTdeBruijn as UDTT
 import qualified DTS.TypeChecker as TC
+import qualified LlmTerm
 import qualified Data.Aeson as Aeson
 import Data.Aeson ((.=))
 import qualified Data.ByteString.Lazy as BL
@@ -1219,6 +1220,86 @@ waniTermSoundnessMain = do
   putStrLn $ printf "\n%d / %d as expected" (length (filter id results)) (length results)
 
 -- ============================================
+-- --llm-build: training data from problems and proof terms a language model wrote
+-- ============================================
+
+llmBuildMain :: [String] -> IO ()
+llmBuildMain args = case args of
+  [problemsFile, outDir] -> do
+    createDirectoryIfMissing True outDir
+    problems <- LlmTerm.readProblems problemsFile
+    outcomes <- forM (zip [1 :: Int ..] problems) $ \(idx, p) -> case p of
+      Left err -> do
+        putStrLn $ printf "[%d] not read: %s" idx err
+        return (printf "%d\t-\t-\tnot read\t%s" idx (oneLine err), Nothing)
+      Right problem -> llmBuildOne idx problem
+    writeFile (outDir </> "results.tsv") $ unlines $
+      List.intercalate "\t" ["idx", "name", "logic", "stage", "detail", "search", "searchTime", "trees", "buildTime", "typeCheck", "pairs"]
+      : map fst outcomes
+    let training = catMaybes (map snd outcomes)
+        stageCount s = length [() | (row, _) <- outcomes, (List.splitOn "\t" row !! 3) == s]
+        labels = Map.fromListWith (+) [ (show l, 1 :: Int)
+                                      | t <- training, (_, r) <- jspJudgmentRules t, Just l <- [BR.dttruleToRuleLabel r] ]
+    B.writeFile (outDir </> "training.bin") (encode training)
+    putStrLn ""
+    putStrLn $ "Problems:        " ++ show (length outcomes)
+    forM_ ["not read", "not converted", "no tree", "tree"] $ \s ->
+      putStrLn $ printf "  %-14s %d" (s ++ ":") (stageCount s)
+    putStrLn $ "Training data:   " ++ (outDir </> "training.bin")
+      ++ " (" ++ show (sum (map (length . jspJudgmentRules) training)) ++ " pairs)"
+    putStrLn $ "Rule labels:     " ++ show (Map.toList labels)
+  _ -> error "Usage: jsem-train-eval-exe --llm-build problems.jsonl outDir"
+  where
+    oneLine = map (\c -> if c `elem` ("\t\n\r" :: String) then ' ' else c)
+
+-- | One problem: convert it, record whether plain Wani proves it on its own, and build
+-- Wani's tree from the term. Only a tree becomes training data.
+llmBuildOne :: Int -> LlmTerm.LlmProblem -> IO (String, Maybe JSeMProblemData)
+llmBuildOne idx problem = do
+  let name = LlmTerm.lpName problem
+      row stage detail rest = List.intercalate "\t" ([show idx, name, LlmTerm.lpLogic problem, stage, oneLine detail] ++ rest)
+  putStr $ printf "[%d] %s: " idx name
+  case LlmTerm.elaborateProblem problem of
+    Left err -> do
+      putStrLn $ "not converted: " ++ err
+      return (row "not converted" err ["-", "-", "-", "-", "-", "-"], Nothing)
+    Right el -> do
+      let query = LlmTerm.elQuery el
+          term = LlmTerm.elTerm el
+          logic = Just (LlmTerm.elLogic el)
+          searchSetting = QT.defaultProofSearchSetting { QT.maxDepth = Just 9, QT.maxTime = Just 30000, QT.logicSystem = logic }
+          buildSetting = searchSetting { QT.maxDepth = Just 15 }
+      searched <- try $ timeout (120 * 1000000) (runProveWithTree Nothing searchSetting query)
+      let (search, searchTime) = case searched of
+            Left (_ :: SomeException) -> ("error", "-")
+            Right Nothing -> ("timeout", "-")
+            Right (Just ([], t)) -> ("not proved", printf "%.3f" (realToFrac t :: Double))
+            Right (Just (_, t)) -> ("proved", printf "%.3f" (realToFrac t :: Double))
+      start <- getCurrentTime
+      built <- try $ timeout (60 * 1000000) $ do
+        ts <- Prove.proveWithTerm buildSetting query term
+        evaluate (length ts) >> return ts
+      end <- getCurrentTime
+      typeChecked <- typeCheckProof query term
+      let buildTime = printf "%.3f" (realToFrac (diffUTCTime end start) :: Double) :: String
+          termText = TL.unpack (IText.toText term)
+      case built of
+        Right (Just ts@(tree : _)) -> do
+          let pairs = proofNodePairs (toProofNode tree)
+          putStrLn $ printf "tree (%d), %d pairs; plain Wani %s" (length ts) (length pairs) search
+          return ( row "tree" termText [search, searchTime, show (length ts), buildTime, typeChecked, show (length pairs)]
+                 , Just (JSeMProblemData name pairs (Just query)) )
+        other -> do
+          let detail = case other of
+                Left (e :: SomeException) -> "error: " ++ takeWhile (/= '\n') (show e)
+                Right Nothing -> "timeout"
+                _ -> "no tree"
+          putStrLn $ printf "%s; plain Wani %s" detail search
+          return (row "no tree" (detail ++ ": " ++ termText) [search, searchTime, "0", buildTime, typeChecked, "0"], Nothing)
+  where
+    oneLine = map (\c -> if c `elem` ("\t\n\r" :: String) then ' ' else c)
+
+-- ============================================
 -- --wani-term-llm-cases: can Wani build its tree from a term an LLM wrote?
 -- ============================================
 
@@ -1654,6 +1735,8 @@ main = do
     ("--wani-term-roundtrip":rest) -> waniTermRoundtripMain rest
     ["--wani-term-cases"] -> waniTermCasesMain
     ["--wani-term-soundness"] -> waniTermSoundnessMain
+    ["--llm-term-selftest"] -> LlmTerm.llmTermSelfTest
+    ("--llm-build":rest) -> llmBuildMain rest
     ["--wani-term-llm-cases"] -> waniTermLlmCasesMain
     ["--wani-term-llm-sample"] -> waniTermLlmSampleMain
     _ -> trainAndEvaluate rawArgs
