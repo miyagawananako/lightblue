@@ -20,7 +20,7 @@ module Main (main) where
 
 import Control.Monad (forM, forM_, when)
 import Control.DeepSeq (rnf)
-import Data.Char (isAlphaNum)
+import Data.Char (isAlphaNum, isSpace)
 import Control.Exception (evaluate, try, bracket, SomeException)
 import System.Random.Shuffle (shuffleM)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist)
@@ -39,6 +39,7 @@ import qualified Data.Set as Set
 import qualified Data.List as List
 import qualified Data.List.Split as List
 import System.Environment (getArgs)
+import System.Exit (exitFailure)
 import System.Mem (performGC, performMajorGC)
 import Text.Printf (printf)
 import qualified ListT
@@ -56,8 +57,10 @@ import qualified DTS.Prover.Wani.WaniBase as WB
 import qualified DTS.Prover.Wani.SearchLog as SL
 import qualified DTS.DTTdeBruijn as DdB
 import qualified Data.Aeson as Aeson
-import Data.Aeson ((.=))
+import Data.Aeson ((.=), (.:))
+import qualified Data.Aeson.Types as AesonT
 import qualified Data.ByteString.Lazy as BL
+import qualified Data.ByteString.Lazy.Char8 as BL8
 
 -- hasktorch関連のインポート
 import Torch.Tensor       (Tensor(..), asValue, asTensor, toDevice)
@@ -72,6 +75,8 @@ import Torch.Control      (mapAccumM)
 -- 可視化と評価用のツール
 import ML.Exp.Chart (drawLearningCurve, drawConfusionMatrix)
 import ML.Exp.Classification (showClassificationReport)
+
+import DttJson ()
 
 -- プロジェクト固有のモジュール
 import DTS.Prover.NeuralWani.SplitJudgment (Token(..), getConstantSymbolsFromJudgment, 
@@ -767,6 +772,66 @@ writeTexReportJSeM outputDir config sessionId results = do
 -- メイン関数
 -- ============================================
 
+-- ============================================
+-- --llm-import: training data from the pairs the verifier wrote
+-- ============================================
+
+-- | Reads accepted.jsonl from the verifier (feature/llm-term-verifier), which builds the
+-- pairs with upstream Wani and hands them over as JSON because the two lines cannot share
+-- the Store encoding. Only problems that survive the round trip become training data.
+llmImportMain :: [String] -> IO ()
+llmImportMain args = case args of
+  [acceptedFile, outDir] -> do
+    createDirectoryIfMissing True outDir
+    contents <- BL.readFile acceptedFile
+    let rows = filter (not . BL8.all isSpace) (BL8.lines contents)
+        outcomes = zipWith importOne [1 :: Int ..] rows
+        training = catMaybes (map snd outcomes)
+        trainingPath = outDir </> "training.bin"
+    forM_ outcomes $ \(fields, _) -> putStrLn (List.intercalate "\t" fields)
+    B.writeFile trainingPath (encode training)
+    reloaded <- try (loadJSeMProblemsFromFile trainingPath)
+    let expected = [(jspJsemId t, length (jspJudgmentRules t)) | t <- training]
+        reloadError = case reloaded of
+          Left (e :: SomeException) -> Just ("cannot read back: " ++ takeWhile (/= '\n') (show e))
+          Right ps
+            | [(jspJsemId t, length (jspJudgmentRules t)) | t <- ps] == expected -> Nothing
+            | otherwise -> Just ("read back " ++ show (length ps) ++ " problems that differ from the "
+                                 ++ show (length training) ++ " written")
+    writeFile (outDir </> "import.tsv") $ unlines $ map (List.intercalate "\t") $
+      ["idx", "name", "pairs", "read", "status", "detail"] : map fst outcomes
+    let matched = length training
+    putStrLn ""
+    putStrLn $ "Training data: " ++ trainingPath
+      ++ " (" ++ show (sum (map snd expected)) ++ " pairs)"
+    forM_ reloadError $ \err -> putStrLn $ "training.bin: " ++ err
+    putStrLn $ printf "Matched %d / %d" matched (length outcomes)
+    when (matched /= length outcomes || reloadError /= Nothing) exitFailure
+  _ -> error "Usage: jsem-train-eval-exe --llm-import accepted.jsonl outDir"
+
+-- | One line of accepted.jsonl: its row in import.tsv, and the problem if the pairs
+-- and the query read back to exactly what was written.
+importOne :: Int -> BL.ByteString -> ([String], Maybe JSeMProblemData)
+importOne idx line = case Aeson.eitherDecode line >>= AesonT.parseEither fields of
+  Left err -> (row "-" "-" "-" "not read" err, Nothing)
+  Right (name, pairs, queryValue, rulesValue) ->
+    case (,) <$> AesonT.parseEither Aeson.parseJSON queryValue
+             <*> AesonT.parseEither Aeson.parseJSON rulesValue of
+      Left err -> (row name (show pairs) "-" "not read" err, Nothing)
+      Right (query, rules) ->
+        let found = length (rules :: [(DTT.Judgment, QT.DTTrule)])
+            problems = [ "pairs is " ++ show pairs | found /= pairs ]
+                    ++ [ "query differs when written back" | Aeson.toJSON (query :: DTT.ProofSearchQuery) /= queryValue ]
+                    ++ [ "judgmentRules differ when written back" | Aeson.toJSON rules /= rulesValue ]
+        in if null problems
+             then (row name (show pairs) (show found) "ok" "-", Just (JSeMProblemData name rules (Just query)))
+             else (row name (show pairs) (show found) "mismatch" (List.intercalate "; " problems), Nothing)
+  where
+    fields = Aeson.withObject "problem" $ \o ->
+      (,,,) <$> o .: "name" <*> (o .: "pairs" :: AesonT.Parser Int) <*> o .: "query" <*> o .: "judgmentRules"
+    row name pairs found status detail = [show idx, name, pairs, found, status, oneLine detail]
+    oneLine = map (\c -> if c `elem` ("\t\n\r" :: String) then ' ' else c)
+
 -- | Pulls "--reuse <dir>" out of the argument list, leaving the positional
 -- arguments untouched so that existing scripts keep working.
 takeReuseOption :: [String] -> (Maybe FilePath, [String])
@@ -778,6 +843,12 @@ takeReuseOption [] = (Nothing, [])
 main :: IO ()
 main = do
   rawArgs <- getArgs
+  case rawArgs of
+    ("--llm-import":rest) -> llmImportMain rest
+    _ -> trainAndEvaluate rawArgs
+
+trainAndEvaluate :: [String] -> IO ()
+trainAndEvaluate rawArgs = do
   let (reuseDir, args0) = takeReuseOption rawArgs
       saveSearchLogs = "--searchlog" `elem` args0
       -- --sequential / --concurrent choose how wani runs independently of
