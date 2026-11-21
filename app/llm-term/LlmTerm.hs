@@ -149,12 +149,49 @@ convType env e = case e of
   List [Atom p, _] | p `elem` ["fst", "snd"] -> fst <$> elab env e Nothing
   List (Atom f : args) | f `notElem` keywords -> do
     f' <- lookupName env f
-    foldl DTT.App f' <$> mapM (convType env) args
+    fst <$> foldM argument (f', typeOf env f') args
   _ -> Left ("not a type: " ++ show e)
   where
     binder k x a b = do
       a' <- convType env a
+      unless (a' == DTT.Entity) $ Left ("quantification over other than entity: " ++ show e)
       k a' <$> convType (bind (Just x) (Just a') env) b
+    -- A lam is only an argument of a higher-order constant, which gives its binder's type.
+    argument (g, gt) arg = do
+      arg' <- case (arg, gt) of
+        (List (Atom "lam" : _), Just (DTT.Pi a@(DTT.Pi _ _) _)) -> etaReduce <$> predicate env a arg
+        (List (Atom "lam" : _), _) -> Left ("lam where no predicate is expected: " ++ show arg)
+        _ -> convType env arg
+      Right (DTT.App g arg', case gt of Just (DTT.Pi _ r) -> Just (instantiate r arg'); _ -> Nothing)
+
+-- | A type of the given predicate type, written as a lam (nested for more arguments).
+predicate :: Env -> DTT.Preterm -> SExpr -> Either String DTT.Preterm
+predicate env (DTT.Pi a r) (List [Atom "lam", Atom x, b]) = DTT.Lam <$> predicate (bind (Just x) (Just a) env) r b
+predicate env _ b = convType env b
+
+-- | Wani compares terms as written, so (lam x (P x)) and P must not both occur.
+etaReduce :: DTT.Preterm -> DTT.Preterm
+etaReduce (DTT.Lam b) = case etaReduce b of
+  DTT.App f (DTT.Var 0) | not (mentions 0 f) -> DTT.shiftIndices f (-1) 0
+  b' -> DTT.Lam b'
+etaReduce m = m
+
+mentions :: Int -> DTT.Preterm -> Bool
+mentions i m = case m of
+  DTT.Var j -> i == j
+  DTT.Lam b -> mentions (i + 1) b
+  DTT.Pi a b -> mentions i a || mentions (i + 1) b
+  DTT.Sigma a b -> mentions i a || mentions (i + 1) b
+  _ -> any' (mentions i) m
+
+containsLam :: DTT.Preterm -> Bool
+containsLam m = case m of
+  DTT.Lam _ -> True
+  _ -> any' containsLam m
+
+-- | Whether p holds of an immediate subterm.
+any' :: (DTT.Preterm -> Bool) -> DTT.Preterm -> Bool
+any' p = either (const True) (const False) . descend (\x -> if p x then Left () else Right x)
 
 nondependent :: (DTT.Preterm -> DTT.Preterm -> DTT.Preterm) -> Env -> [SExpr] -> Either String DTT.Preterm
 nondependent _ env [a] = convType env a
@@ -339,6 +376,7 @@ rewriteTerm env s t h = do
   ty <- maybe (Left ("cannot infer the type of " ++ show headExpr)) Right hdType
   (pieces, body) <- walk [] ty args
   unless (isAtomic body) $ Left ("rewrite target is not atomic: " ++ show h)
+  when (containsLam body) $ Left ("rewrite target contains a lam: " ++ show h)
   let rewritten = replace s t body
   when (rewritten == body) $ Left ("nothing to rewrite in " ++ show h)
   Right (apps (DTT.App eqElim hd) pieces, Just rewritten)
@@ -362,6 +400,9 @@ rewriteTerm env s t h = do
       where
         lenv = foldl (\en _ -> bind Nothing Nothing en) env instantiated
         go m
+          -- Wani infers no type for a lam, so it finds no place in a formula with one
+          -- (Forward.searchType).
+          | containsLam m = []
           | isObject m && rewriteHere m = [t, newEqOld]
           | DTT.App f x <- m = go f ++ go x
           | DTT.Eq _ l r <- m = go l ++ go r
@@ -417,9 +458,11 @@ elaborateProblem p = do
   let env0 = Env sig []
   (env, ctx) <- foldM (\(en, acc) (name, tyStr) -> do
                          ty <- parseSExpr tyStr >>= convType en
+                         proposition (name ++ " : " ++ tyStr) ty
                          Right (bind (Just name) (Just ty) en, ty : acc))
                       (env0, []) (lpContext p)
   goal <- parseSExpr (lpGoal p) >>= convType env
+  proposition ("goal " ++ lpGoal p) goal
   termExpr <- parseSExpr (lpTerm p)
   let usesDne = Atom "dne" `elem` atoms termExpr
   when (usesDne /= (logic == QT.Classical)) $ Left "logic does not match the use of dne"
@@ -432,13 +475,16 @@ elaborateProblem p = do
   where
     atoms (List xs) = concatMap atoms xs
     atoms a = [a]
+    -- A constant would otherwise prove a hypothesis or goal written as one of its types.
+    proposition what ty = when (signatureType ty) $ Left ("not a proposition: " ++ what)
 
--- | Constants only: propositions, individuals, predicates and functions on individuals.
+-- | Constants only: propositions, individuals, and functions, predicates and higher-order
+-- constants over them. No proof can be one, as its type ends in type or entity.
 signatureType :: DTT.Preterm -> Bool
 signatureType t = case t of
   DTT.Type -> True
   DTT.Entity -> True
-  DTT.Pi DTT.Entity b -> signatureType b
+  DTT.Pi a b -> signatureType a && signatureType b
   _ -> False
 
 -- ============================================
