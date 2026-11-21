@@ -530,12 +530,39 @@ selfTestCases =
   , (problem "case-var-disj" []
        "(forall x entity (-> (or (P x) (Q x)) (-> (P x) p) (-> (Q x) p) p))"
        "(lam x (lam h (lam hp (lam hq (case h p (lam u (hp u)) (lam v (hq v)))))))", Nothing)
+  -- Higher-order constants, as in JSeM's ＃可能, 成る and ほとんど.
+  , (higherOrder "ho-member" [("h", "(can (lam y (R y a)) b)")] "(can (lam y (R y a)) b)" "h", Nothing)
+  , (higherOrder "ho-apply" [("h", "(forall x entity (-> (can (lam y (R y x)) x) (Q x)))"), ("hc", "(can (lam y (R y a)) a)")]
+       "(Q a)" "(h a hc)", Nothing)
+  , (higherOrder "ho-outer-var" [("h", "(forall x entity (can (lam y (R y x)) x))")] "(can (lam y (R y a)) a)" "(h a)", Nothing)
+  , (higherOrder "ho-exists" [("h", "(exists x entity (and (P x) (can (lam y (R y x)) x)))")]
+       "(exists z entity (can (lam y (R y z)) z))" "(pair (fst h) (snd (snd h)))", Nothing)
+  , (higherOrder "ho-prop" [("h", "(nar (P a))"), ("hq", "(-> (nar (P a)) (Q a))")] "(Q a)" "(hq h)", Nothing)
+  , (higherOrder "ho-two-lams" [("h", "(most (lam y (R y a)) (lam y (and (P y) (Q y))))")]
+       "(most (lam y (R y a)) (lam y (and (P y) (Q y))))" "h", Nothing)
+  , (higherOrder "ho-nested" [("h", "(can (lam y (can (lam z (R z y)) y)) a)")] "(can (lam y (can (lam z (R z y)) y)) a)" "h", Nothing)
+  , (higherOrder "ho-proj-in-body" [("h", "(exists x entity (P x))"), ("hc", "(can (lam y (R y (fst h))) a)")]
+       "(can (lam y (R y (fst h))) a)" "hc", Nothing)
+  , (higherOrder "ho-eta" [("h", "(can (lam y (P y)) a)")] "(can P a)" "h", Nothing)
+  , (higherOrder "ho-premise-rewrite" [("h", "(-> (can (lam y (R y c)) a) (Q a))"), ("e", "(= a b)")]
+       "(-> (can (lam y (R y c)) a) (Q b))" "(lam u (rewrite e (h u)))", Nothing)
+  -- Each of these should fail to convert.
+  , (higherOrder "ho-rewrite-lam" [("h", "(can (lam y (R y c)) a)"), ("e", "(= a b)")]
+       "(can (lam y (R y c)) b)" "(rewrite e h)", Nothing)
+  , (higherOrder "ho-lam-not-predicate" [("h", "(P (lam y (R y a)))")] "(P (lam y (R y a)))" "h", Nothing)
+  , (higherOrder "ho-quantify-predicate" [] "(forall q (-> entity type) (-> (q a) (q a)))" "(lam q (lam h h))", Nothing)
+  , (higherOrder "ho-goal-not-proposition" [] "type" "p", Nothing)
+  , (LlmProblem "ho-proof-in-signature" "" "intuitionistic" [("k", "false")] [] "false" "k", Nothing)
   ]
   where
-    problem name ctx goal term = LlmProblem name "" "intuitionistic"
+    problem name ctx goal term = LlmProblem name "" "intuitionistic" baseSignature ctx goal term
+    higherOrder name ctx goal term = LlmProblem name "" "intuitionistic"
+      (baseSignature ++ [ ("can", "(-> (-> entity type) entity type)"), ("nar", "(-> type type)")
+                        , ("most", "(-> (-> entity type) (-> entity type) type)") ])
+      ctx goal term
+    baseSignature =
       [ ("p", "type"), ("a", "entity"), ("b", "entity"), ("c", "entity"), ("P", "(-> entity type)")
       , ("Q", "(-> entity type)"), ("R", "(-> entity entity type)"), ("f", "(-> entity entity)") ]
-      ctx goal term
 
 llmTermSelfTest :: IO ()
 llmTermSelfTest = forM_ selfTestCases $ \(p, expected) -> do
