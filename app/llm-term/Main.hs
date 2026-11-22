@@ -66,7 +66,7 @@ llmBuild concurrent plainSearch args = case args of
           (row, built) <- llmBuildOne concurrent plainSearch idx problem
           return (row, fmap ((,) object) built)
     writeFile (outDir </> "results.tsv") $ unlines $
-      List.intercalate "\t" ["idx", "name", "logic", "stage", "detail", "search", "searchTime", "trees", "buildTime", "typeCheck", "pairs", "depth9"]
+      List.intercalate "\t" ["idx", "name", "logic", "stage", "detail", "search", "searchTime", "trees", "buildTime", "typeCheck", "pairs", "depth9", "height", "proofDepth"]
       : map fst outcomes
     BLC.writeFile (outDir </> "accepted.jsonl") $ BLC.unlines
       [ Aeson.encode (Aeson.Object (KeyMap.union (builtFields b) object)) | (_, Just (object, b)) <- outcomes ]
@@ -93,6 +93,8 @@ data Built = Built
   , builtQuery      :: DTT.ProofSearchQuery
   , builtPairs      :: [(DTT.Judgment, QT.DTTrule)]  -- ^ of the first tree
   , builtDepth9     :: String
+  , builtHeight     :: Int
+  , builtProofDepth :: Int
   }
 
 builtFields :: Built -> Aeson.Object
@@ -105,6 +107,8 @@ builtFields b = KeyMap.fromList
   , "query" .= builtQuery b
   , "judgmentRules" .= builtPairs b
   , "depth9" .= builtDepth9 b
+  , "height" .= builtHeight b
+  , "proofDepth" .= builtProofDepth b
   ]
 
 -- | One problem: convert it, record whether plain Wani proves it on its own, and build
@@ -120,7 +124,7 @@ llmBuildOne concurrent plainSearch idx problem = do
   case converted of
     Left err -> do
       putStrLn $ "not converted: " ++ err
-      return (row "not converted" err ["-", "-", "-", "-", "-", "-", "-"], Nothing)
+      return (row "not converted" err ["-", "-", "-", "-", "-", "-", "-", "-", "-"], Nothing)
     Right el -> do
       let query = LlmTerm.elQuery el
           term = LlmTerm.elTerm el
@@ -158,17 +162,39 @@ llmBuildOne concurrent plainSearch idx problem = do
                 Right (Just 0) -> "exceeds"
                 Right (Just _) -> "fits"
           putStrLn $ printf "tree (%d), %d pairs, depth 9: %s; plain Wani %s" (length ts) (length pairs) depth9 search
-          return ( row "tree" termText [search, searchTime, show (length ts), buildTime, typeChecked, show (length pairs), depth9]
-                 , Just (Built (search <$ searched) searchSeconds (length ts) query pairs depth9) )
+          let height = treeHeight tree
+              steps = proofDepth tree
+          return ( row "tree" termText [search, searchTime, show (length ts), buildTime, typeChecked, show (length pairs), depth9, show height, show steps]
+                 , Just (Built (search <$ searched) searchSeconds (length ts) query pairs depth9 height steps) )
         other -> do
           let detail = case other of
                 Left (e :: SomeException) -> "error: " ++ takeWhile (/= '\n') (show e)
                 Right Nothing -> "timeout"
                 _ -> "no tree"
           putStrLn $ printf "%s; plain Wani %s" detail search
-          return (row "no tree" (detail ++ ": " ++ termText) [search, searchTime, "0", buildTime, typeChecked, "0", "-"], Nothing)
+          return (row "no tree" (detail ++ ": " ++ termText) [search, searchTime, "0", buildTime, typeChecked, "0", "-", "-", "-"], Nothing)
   where
     oneLine = map (\c -> if c `elem` ("\t\n\r" :: String) then ' ' else c)
+
+-- | Nodes on the longest path, type-checking branches included, as Wani's depth limit
+-- counts them (a tree of height h needs a limit of about h - 1).
+treeHeight :: I.Tree r a -> Int
+treeHeight t = 1 + maximum (0 : map treeHeight (I.daughters t))
+
+-- | Rules on the longest path of the proof proper, the number of steps a generated
+-- problem is asked for: only judgments that prove a proposition count, not those that
+-- form a type or name an individual, function or predicate, nor leaves.
+proofDepth :: I.Tree r DTT.Judgment -> Int
+proofDepth t
+  | notProof (DTT.typ (I.node t)) || null (I.daughters t) = 0
+  | otherwise = 1 + maximum (map proofDepth (I.daughters t))
+  where
+    notProof ty = case ty of
+      DTT.Type -> True
+      DTT.Kind -> True
+      DTT.Entity -> True
+      DTT.Pi a b -> notProof a && notProof b
+      _ -> False
 
 -- | Pre-order, the same order as proofNodePairs on the NeuralWani line.
 treePairs :: I.Tree QT.DTTrule DTT.Judgment -> [(DTT.Judgment, QT.DTTrule)]
