@@ -38,19 +38,21 @@ main = do
   case args of
     ["--llm-term-selftest"] -> LlmTerm.llmTermSelfTest
     ("--llm-build":rest) -> llmBuildMain rest
-    _ -> error "Usage: llmTerm --llm-term-selftest | --llm-build [--sequential] problems.jsonl outDir"
+    _ -> error "Usage: llmTerm --llm-term-selftest | --llm-build [--sequential] [--no-plain-search] problems.jsonl outDir"
 
 -- ============================================
 -- --llm-build: training data from problems and proof terms a language model wrote
 -- ============================================
 
 llmBuildMain :: [String] -> IO ()
-llmBuildMain ("--sequential":args) = llmBuild False args
-llmBuildMain args = llmBuild True args
+llmBuildMain args =
+  llmBuild ("--sequential" `notElem` args) ("--no-plain-search" `notElem` args)
+           (filter (`notElem` ["--sequential", "--no-plain-search"]) args)
 
--- | The first argument is `QT.concurrent` for both the plain search and the build.
-llmBuild :: Bool -> [String] -> IO ()
-llmBuild concurrent args = case args of
+-- | The first argument is `QT.concurrent` for both the plain search and the build; the
+-- second, whether to run the plain search, which generating data does not need.
+llmBuild :: Bool -> Bool -> [String] -> IO ()
+llmBuild concurrent plainSearch args = case args of
   [problemsFile, outDir] -> do
     createDirectoryIfMissing True outDir
     -- Each line is read twice: as a problem, and as the object accepted.jsonl extends.
@@ -61,7 +63,7 @@ llmBuild concurrent args = case args of
           putStrLn $ printf "[%d] not read: %s" idx err
           return (printf "%d\t-\t-\tnot read\t%s" idx (oneLine err), Nothing)
         Right (problem, object) -> do
-          (row, built) <- llmBuildOne concurrent idx problem
+          (row, built) <- llmBuildOne concurrent plainSearch idx problem
           return (row, fmap ((,) object) built)
     writeFile (outDir </> "results.tsv") $ unlines $
       List.intercalate "\t" ["idx", "name", "logic", "stage", "detail", "search", "searchTime", "trees", "buildTime", "typeCheck", "pairs", "depth9"]
@@ -78,14 +80,14 @@ llmBuild concurrent args = case args of
     putStrLn $ "Accepted:        " ++ (outDir </> "accepted.jsonl")
     putStrLn $ "Pairs:           " ++ show (length rules)
     putStrLn $ "Rule labels:     " ++ show (Map.toList labels)
-    putStrLn $ "Plain search:    " ++ if concurrent then "concurrent" else "sequential"
-  _ -> error "Usage: llmTerm --llm-build [--sequential] problems.jsonl outDir"
+    putStrLn $ "Plain search:    " ++ if not plainSearch then "skipped" else if concurrent then "concurrent" else "sequential"
+  _ -> error "Usage: llmTerm --llm-build [--sequential] [--no-plain-search] problems.jsonl outDir"
   where
     oneLine = map (\c -> if c `elem` ("\t\n\r" :: String) then ' ' else c)
 
 -- | A problem whose term Wani built a tree from.
 data Built = Built
-  { builtSearch     :: String
+  { builtSearch     :: Maybe String  -- ^ Nothing when the plain search is skipped
   , builtSearchTime :: Maybe Double
   , builtTrees      :: Int
   , builtQuery      :: DTT.ProofSearchQuery
@@ -107,8 +109,8 @@ builtFields b = KeyMap.fromList
 
 -- | One problem: convert it, record whether plain Wani proves it on its own, and build
 -- Wani's tree from the term.
-llmBuildOne :: Bool -> Int -> LlmTerm.LlmProblem -> IO (String, Maybe Built)
-llmBuildOne concurrent idx problem = do
+llmBuildOne :: Bool -> Bool -> Int -> LlmTerm.LlmProblem -> IO (String, Maybe Built)
+llmBuildOne concurrent plainSearch idx problem = do
   let name = LlmTerm.lpName problem
       row stage detail rest = List.intercalate "\t" ([show idx, name, LlmTerm.lpLogic problem, stage, oneLine detail] ++ rest)
   putStr $ printf "[%d] %s: " idx name
@@ -124,12 +126,15 @@ llmBuildOne concurrent idx problem = do
           term = LlmTerm.elTerm el
           searchSetting = settingFor el
           buildSetting = searchSetting { QT.maxDepth = Just 15 }
-      searched <- try $ timeout (120 * 1000000) (runProveWithTree searchSetting query)
+      searched <- if plainSearch
+        then Just <$> try (timeout (120 * 1000000) (runProveWithTree searchSetting query))
+        else return Nothing
       let (search, searchSeconds) = case searched of
-            Left (_ :: SomeException) -> ("error", Nothing)
-            Right Nothing -> ("timeout", Nothing)
-            Right (Just ([], t)) -> ("not proved", Just (realToFrac t :: Double))
-            Right (Just (_, t)) -> ("proved", Just (realToFrac t))
+            Nothing -> ("-", Nothing)
+            Just (Left (_ :: SomeException)) -> ("error", Nothing)
+            Just (Right Nothing) -> ("timeout", Nothing)
+            Just (Right (Just ([], t))) -> ("not proved", Just (realToFrac t :: Double))
+            Just (Right (Just (_, t))) -> ("proved", Just (realToFrac t))
           searchTime = maybe "-" (printf "%.3f") searchSeconds :: String
       start <- getCurrentTime
       built <- try $ timeout (60 * 1000000) $ do
@@ -154,7 +159,7 @@ llmBuildOne concurrent idx problem = do
                 Right (Just _) -> "fits"
           putStrLn $ printf "tree (%d), %d pairs, depth 9: %s; plain Wani %s" (length ts) (length pairs) depth9 search
           return ( row "tree" termText [search, searchTime, show (length ts), buildTime, typeChecked, show (length pairs), depth9]
-                 , Just (Built search searchSeconds (length ts) query pairs depth9) )
+                 , Just (Built (search <$ searched) searchSeconds (length ts) query pairs depth9) )
         other -> do
           let detail = case other of
                 Left (e :: SomeException) -> "error: " ++ takeWhile (/= '\n') (show e)
