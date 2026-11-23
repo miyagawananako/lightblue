@@ -469,7 +469,8 @@ elaborateProblem p = do
   (term, _) <- elab env termExpr (Just goal)
   Right Elaborated
     { elLogic = logic
-    , elQuery = DTT.ProofSearchQuery [(TL.pack n, t) | (n, t) <- sig] ctx goal
+    -- lightblue keeps the latest declaration first, as it does for the context
+    , elQuery = DTT.ProofSearchQuery (reverse [(TL.pack n, t) | (n, t) <- sig]) ctx goal
     , elTerm = term
     }
   where
