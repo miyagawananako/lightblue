@@ -450,6 +450,10 @@ elaborateProblem p = do
     "intuitionistic" -> Right QT.Intuitionistic
     "classical" -> Right QT.Classical
     l -> Left ("unknown logic: " ++ l)
+  -- elab looks a name up from the first declaration, Wani from the latest
+  let names = map fst (lpSignature p)
+  forM_ (zip [0 :: Int ..] names) $ \(i, name) ->
+    when (name `elem` take i names) $ Left ("declared twice: " ++ name)
   sig <- forM (lpSignature p) $ \(name, tyStr) -> do
     when (name `elem` keywords) $ Left ("keyword used as a name: " ++ name)
     ty <- parseSExpr tyStr >>= convType (Env [] [])
@@ -554,6 +558,8 @@ selfTestCases =
   , (higherOrder "ho-quantify-predicate" [] "(forall q (-> entity type) (-> (q a) (q a)))" "(lam q (lam h h))", Nothing)
   , (higherOrder "ho-goal-not-proposition" [] "type" "p", Nothing)
   , (LlmProblem "ho-proof-in-signature" "" "intuitionistic" [("k", "false")] [] "false" "k", Nothing)
+  , (LlmProblem "declared-twice" "" "intuitionistic" [("a", "entity"), ("P", "(-> entity type)"), ("a", "type")]
+       [("h", "(P a)")] "(P a)" "h", Nothing)
   ]
   where
     problem name ctx goal term = LlmProblem name "" "intuitionistic" baseSignature ctx goal term
