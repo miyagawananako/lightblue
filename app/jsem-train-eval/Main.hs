@@ -31,7 +31,7 @@ import Data.Time.LocalTime (getZonedTime, zonedTimeToLocalTime)
 import Data.Time.Clock (getCurrentTime, diffUTCTime, NominalDiffTime)
 import qualified Data.Time as Time
 import qualified Data.ByteString as B     --bytestring
-import Data.Store (Store, encode, decode)
+import Data.Store (PeekException, Store, encode, decode)
 import qualified GHC.Generics as G
 import Data.Ord (Down(..))
 import qualified Data.Map.Strict as Map
@@ -1170,7 +1170,8 @@ main = do
   putStrLn "Loading saved model..."
   emptyModel <- sample hyperParams
   loadedModel <- loadParams emptyModel modelFileName
-  frequentWordsEither <- decode <$> B.readFile frequentWordsFileName
+  frequentWordsEither <-
+    (decode <$> B.readFile frequentWordsFileName) :: IO (Either PeekException [TL.Text])
   loadedFrequentWords <- case frequentWordsEither of
     Left err -> error $ "Failed to decode frequentWords: " ++ show err
     Right ws -> return ws

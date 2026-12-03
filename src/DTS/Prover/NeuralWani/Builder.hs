@@ -12,7 +12,7 @@ import qualified DTS.DTTdeBruijn as DdB
 
 import qualified Data.Text.Lazy as T
 import qualified Data.ByteString as B --bytestring
-import Data.Store (decode)
+import Data.Store (PeekException, decode)
 
 import Torch.Serialize (loadParams)
 import Torch.NN (sample)
@@ -58,7 +58,8 @@ neuralWaniBuilder = do
       delimiterToken = S.Eo
   emptyModel <- sample hyperParams
   model <- loadParams emptyModel modelPath
-  frequentWordsEither <- decode <$> B.readFile frequentWordsPath
+  frequentWordsEither <-
+    (decode <$> B.readFile frequentWordsPath) :: IO (Either PeekException [T.Text])
   frequentWords <- case frequentWordsEither of
     Left err -> error $ "Failed to decode frequentWords: " ++ show err
     Right ws -> return ws
