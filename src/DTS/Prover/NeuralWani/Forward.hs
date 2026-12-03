@@ -22,7 +22,7 @@ import Torch.Layer.Linear (LinearHypParams(..),LinearParams,linearLayer)
 import Torch.Layer.LSTM   (LstmHypParams(..),LstmParams,lstmLayers)
 
 --プロジェクト固有のモジュール
-import DTS.Prover.NeuralWani.SplitJudgment (Token(..), splitJudgment, DelimiterToken(..), WordMap)
+import DTS.Prover.NeuralWani.SplitJudgment (Token(..), splitJudgment, DelimiterToken(..))
 
 -- | ニューラルネットワークのハイパーパラメータを定義するデータ型
 data HypParams = HypParams {
@@ -123,15 +123,14 @@ extractLastOutput tensor bi_directional =
 -- * judgment - 予測対象のJudgment
 -- * bi_directional - 双方向LSTMを使用するかどうか
 -- * topK - 取得する上位件数（`Nothing` の場合は全件）
--- * wordMap - 頻出語からトークンへのマッピング（buildWordMapで事前構築）
 -- * delimiterToken - 区切り用トークンの種類（splitJudgmentに必要）
 --
 -- 戻り値：
 -- * 予測された規則のリスト（確率の高い順にソート済み、BR.RuleLabel）
-predictRule :: Device -> Params -> U.Judgment -> Bool -> Maybe Int -> WordMap -> DelimiterToken -> [BR.RuleLabel]
-predictRule device params judgment bi_directional topK wordMap delimiterToken =
+predictRule :: Device -> Params -> U.Judgment -> Bool -> Maybe Int -> DelimiterToken -> [BR.RuleLabel]
+predictRule device params judgment bi_directional topK delimiterToken =
   -- Judgmentをトークン列に変換
-  let tokens = splitJudgment judgment wordMap delimiterToken
+  let tokens = splitJudgment judgment delimiterToken
       -- forward関数を呼び出して予測確率テンソルを取得
       output' = forward device params tokens bi_directional
       -- テンソルから値を取得（形状は[1, num_rules]）

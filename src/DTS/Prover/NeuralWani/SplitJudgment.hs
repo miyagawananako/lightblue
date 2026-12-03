@@ -11,6 +11,7 @@ module DTS.Prover.NeuralWani.SplitJudgment
     , DelimiterToken(..)
     , dttruleToRuleLabel
     , buildWordMap
+    , buildJudgmentWordMap
     , WordMap
     ) where
 
@@ -134,6 +135,17 @@ buildWordMap frequentWords =
                   Word11, Word12, Word13, Word14, Word15, Word16, Word17, Word18, Word19, Word20,
                   Word21, Word22, Word23, Word24, Word25, Word26, Word27, Word28, Word29, Word30, Word31]
 
+-- | The vocabulary is local to one judgment: constants take Word1, Word2, ...
+-- in the order the signature declares them, so a number stands for a position
+-- in the signature rather than for a word in a corpus-wide ranking.
+-- Entity, which wani puts in every signature, keeps its own token.
+buildJudgmentWordMap :: U.Judgment -> WordMap
+buildJudgmentWordMap judgment =
+  Map.insert entityName Entity' $ buildWordMap $
+    filter (/= entityName) $ List.nub $ getConstantSymbolsFromJudgment judgment
+  where
+    entityName = T.pack "Entity"
+
 -- | DList版のwrap関数（O(1)での連結）
 wrapPretermDL :: DList Token -> DelimiterToken -> DList Token
 wrapPretermDL xs Paren = DL.singleton LPAREN <> xs <> DL.singleton RPAREN
@@ -231,9 +243,9 @@ splitJudgmentDL judgment wordMap delimiterToken =
 
 -- | splitJudgment（公開インターフェース）
 -- 内部でDListを使用し、最後にリストに変換
-splitJudgment :: U.Judgment -> WordMap -> DelimiterToken -> [Token]
-splitJudgment judgment wordMap delimiterToken = 
-  DL.toList $ splitJudgmentDL judgment wordMap delimiterToken
+splitJudgment :: U.Judgment -> DelimiterToken -> [Token]
+splitJudgment judgment delimiterToken =
+  DL.toList $ splitJudgmentDL judgment (buildJudgmentWordMap judgment) delimiterToken
 
 -- | DTTruleからRuleLabelへの変換関数
 -- lightblueのBR.dttruleToRuleLabelをエクスポート

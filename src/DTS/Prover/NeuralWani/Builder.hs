@@ -62,8 +62,6 @@ neuralWaniBuilder = do
   frequentWords <- case frequentWordsEither of
     Left err -> error $ "Failed to decode frequentWords: " ++ show err
     Right ws -> return ws
-  -- 頻出語リストをMapに事前変換（高速化のため）
-  let wordMap = S.buildWordMap frequentWords
   cacheRef <- newIORef (Map.empty :: Map.Map DdB.Judgment [BR.RuleLabel])
   return $ \goal availableRuleLabels ->
     let maybeJudgment = WB.goal2NeuralWaniJudgement goal
@@ -78,7 +76,7 @@ neuralWaniBuilder = do
                   return cachedResult
                 Nothing -> do
                   putStrLn "Cache Miss. Predicting..."
-                  let result = F.predictRule device model judgment bi_directional Nothing wordMap delimiterToken
+                  let result = F.predictRule device model judgment bi_directional Nothing delimiterToken
                   putStrLn "Prediction finished. Updating cache..."
                   modifyIORef' cacheRef (Map.insert judgment result)
                   return result
@@ -87,7 +85,7 @@ neuralWaniBuilder = do
         --       case Map.lookup judgment cache of
         --         Just cacheResult -> return cacheResult
         --         Nothing -> do
-        --           let result = F.predictRule device model judgment bi_directional Nothing wordMap delimiterToken
+        --           let result = F.predictRule device model judgment bi_directional Nothing delimiterToken
         --           modifyIORef' cacheRef (Map.insert judgment result)
         --           return result
             filteredRuleLabels = filter (`elem` availableRuleLabels) predictedRuleLabels

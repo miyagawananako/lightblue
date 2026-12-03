@@ -79,7 +79,7 @@ import ML.Exp.Classification (showClassificationReport)
 -- プロジェクト固有のモジュール
 import DTS.Prover.NeuralWani.SplitJudgment (Token(..), getConstantSymbolsFromJudgment, 
                                             getFrequentConstantSymbols, splitJudgment, DelimiterToken(..), 
-                                            dttruleToRuleLabel, buildWordMap, WordMap)
+                                            dttruleToRuleLabel)
 import DTS.Prover.NeuralWani.Forward (HypParams(..), Params(..), forward, predictRule)
 
 -- ============================================
@@ -431,9 +431,9 @@ writeProofTrees baseDir baseName trees = do
 -- | NeuralWaniを構築する関数（学習済みモデルから）
 -- The cache must be created in IO: made with `unsafePerformIO $ newIORef`,
 -- GHC is free to share one cache between all the calls.
-buildNeuralWani :: Device -> Params -> WordMap -> Bool -> Maybe Int -> DelimiterToken 
+buildNeuralWani :: Device -> Params -> Bool -> Maybe Int -> DelimiterToken 
                 -> IO (WB.Goal -> [BR.RuleLabel] -> [BR.RuleLabel])
-buildNeuralWani device model wordMap biDirectional topK delimiterToken = do
+buildNeuralWani device model biDirectional topK delimiterToken = do
   cacheRef <- newIORef (Map.empty :: Map.Map DdB.Judgment [BR.RuleLabel])
   return $ \goal availableRuleLabels ->
     let maybeJudgment = WB.goal2NeuralWaniJudgement goal
@@ -445,7 +445,7 @@ buildNeuralWani device model wordMap biDirectional topK delimiterToken = do
                 Just cachedResult -> 
                   return cachedResult
                 Nothing -> do
-                  let result = predictRule device model judgment biDirectional topK wordMap delimiterToken
+                  let result = predictRule device model judgment biDirectional topK delimiterToken
                   modifyIORef' cacheRef (Map.insert judgment result)
                   return result
             
@@ -1007,9 +1007,8 @@ main = do
                     Nothing -> Nothing) filteredDataset
       wordList = concatMap (getConstantSymbolsFromJudgment . fst) dataset
       frequentWords = getFrequentConstantSymbols wordList
-      wordMap = buildWordMap frequentWords
       -- トークン列に変換
-      constructorData = map (\(judgment, _) -> splitJudgment judgment wordMap delimiterToken) dataset
+      constructorData = map (\(judgment, _) -> splitJudgment judgment delimiterToken) dataset
       ruleList = map snd dataset
   
   putStrLn $ "Filtered to " ++ show (length dataset) ++ " pairs (backward rules only)"
@@ -1175,7 +1174,6 @@ main = do
   loadedFrequentWords <- case frequentWordsEither of
     Left err -> error $ "Failed to decode frequentWords: " ++ show err
     Right ws -> return ws
-  let loadedWordMap = buildWordMap loadedFrequentWords
   putStrLn "Model loaded successfully."
 
   -- テスト問題に対して証明探索を実行（クエリと証明木も保存）
@@ -1198,7 +1196,7 @@ main = do
   B.writeFile testCasesFileName (encode testCases)
   putStrLn $ "Test cases saved to: " ++ testCasesFileName
 
-  let newNeuralWani = buildNeuralWani device loadedModel loadedWordMap biDirectional topK delimiterToken
+  let newNeuralWani = buildNeuralWani device loadedModel biDirectional topK delimiterToken
   putStrLn $ "NeuralWani cache scope: " ++ showCacheScope cacheScope
 
   forM_ timeLimits $ \timeLimit -> do
