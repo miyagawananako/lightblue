@@ -28,7 +28,7 @@ import qualified Interface.Text as IText
 
 import TPTP.Convert (processFile)
 import qualified TPTPInfo as TI
-import DTS.Prover.NeuralWani.Builder (neuralWaniBuilder, modelPath, frequentWordsPath)
+import DTS.Prover.NeuralWani.Builder (neuralWaniBuilder, modelPath)
 
 data EvalResult = EvalResult
   { erFilename       :: T.Text
@@ -520,7 +520,6 @@ generateTexContent config sessionId results skipped = T.unlines
   , "\\item logicSystem: \\textbf{" <> T.pack (logicSystemToStr (cfgLogicSystem config)) <> "}"
   , "\\item Session ID: \\texttt{" <> escapeTeX (T.pack sessionId) <> "}"
   , "\\item NeuralWani Model: \\texttt{" <> escapeTeX (T.pack modelPath) <> "}"
-  , "\\item NeuralWani FrequentWords: \\texttt{" <> escapeTeX (T.pack frequentWordsPath) <> "}"
   , "\\item Proof Trees (Normal): \\texttt{evaluateResult/proofTrees\\_" <> escapeTeX (T.pack sessionId) <> "/normal/}"
   , "\\item Proof Trees (NeuralWani): \\texttt{evaluateResult/proofTrees\\_" <> escapeTeX (T.pack sessionId) <> "/neural/}"
   , "\\end{itemize}"

@@ -1,7 +1,6 @@
 module DTS.Prover.NeuralWani.Builder
   ( neuralWaniBuilder
   , modelPath
-  , frequentWordsPath
   ) where
 
 import qualified DTS.Prover.Wani.WaniBase as WB
@@ -9,10 +8,6 @@ import qualified DTS.Prover.Wani.BackwardRules as BR
 import qualified DTS.Prover.Wani.Arrowterm as A
 import qualified DTS.QueryTypes as QT
 import qualified DTS.DTTdeBruijn as DdB
-
-import qualified Data.Text.Lazy as T
-import qualified Data.ByteString as B --bytestring
-import Data.Store (PeekException, decode)
 
 import Torch.Serialize (loadParams)
 import Torch.NN (sample)
@@ -28,15 +23,10 @@ import System.IO.Unsafe (unsafePerformIO)
 modelPath :: FilePath
 -- modelPath = "trainedDataBackwardWithoutF/typeEo_biFalse_s32_lr5.0e-4_i128_h128_layer1/2025-12-16_13-41-38/seq-class.model"
 modelPath = "jsem_typeEo_biTrue_s32_lr5.0e-4_i128_h128_layer1/2026-01-29_07-13-40/seq-class.model"
-frequentWordsPath :: FilePath
--- frequentWordsPath = "trainedDataBackwardWithoutF/typeEo_biFalse_s32_lr5.0e-4_i128_h128_layer1/2025-12-16_13-41-38/frequentWords.bin"
-frequentWordsPath = "jsem_typeEo_biTrue_s32_lr5.0e-4_i128_h128_layer1/2026-01-29_07-13-40/frequentWords.bin"
 
 -- CPU用のパス
 -- modelPath :: FilePath
 -- modelPath = "trainedDataBackwardWithoutF/typeUnused_biFalse_s32_lr5.0e-4_i256_h256_layer1/2025-12-15_12-14-54/seq-class.model"
--- frequentWordsPath :: FilePath
--- frequentWordsPath = "trainedDataBackwardWithoutF/typeUnused_biFalse_s32_lr5.0e-4_i256_h256_layer1/2025-12-15_12-14-54/frequentWords.bin"
 
 
 -- lightblue内に置く関数
@@ -58,11 +48,6 @@ neuralWaniBuilder = do
       delimiterToken = S.Eo
   emptyModel <- sample hyperParams
   model <- loadParams emptyModel modelPath
-  frequentWordsEither <-
-    (decode <$> B.readFile frequentWordsPath) :: IO (Either PeekException [T.Text])
-  frequentWords <- case frequentWordsEither of
-    Left err -> error $ "Failed to decode frequentWords: " ++ show err
-    Right ws -> return ws
   cacheRef <- newIORef (Map.empty :: Map.Map DdB.Judgment [BR.RuleLabel])
   return $ \goal availableRuleLabels ->
     let maybeJudgment = WB.goal2NeuralWaniJudgement goal

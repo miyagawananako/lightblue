@@ -31,7 +31,7 @@ import Data.Time.LocalTime (getZonedTime, zonedTimeToLocalTime)
 import Data.Time.Clock (getCurrentTime, diffUTCTime, NominalDiffTime)
 import qualified Data.Time as Time
 import qualified Data.ByteString as B     --bytestring
-import Data.Store (PeekException, Store, encode, decode)
+import Data.Store (Store, encode, decode)
 import qualified GHC.Generics as G
 import Data.Ord (Down(..))
 import qualified Data.Map.Strict as Map
@@ -77,8 +77,7 @@ import ML.Exp.Chart (drawLearningCurve, drawConfusionMatrix)
 import ML.Exp.Classification (showClassificationReport)
 
 -- プロジェクト固有のモジュール
-import DTS.Prover.NeuralWani.SplitJudgment (Token(..), getConstantSymbolsFromJudgment, 
-                                            getFrequentConstantSymbols, splitJudgment, DelimiterToken(..), 
+import DTS.Prover.NeuralWani.SplitJudgment (Token(..), splitJudgment, DelimiterToken(..), 
                                             dttruleToRuleLabel)
 import DTS.Prover.NeuralWani.Forward (HypParams(..), Params(..), forward, predictRule)
 
@@ -296,9 +295,9 @@ formatTimeNominal t = TL.pack $ printf "%.3f sec" (realToFrac t :: Double)
 
 -- | モデルの学習を行う関数
 trainModel :: Device -> HypParams -> [([Token], BR.RuleLabel)] -> [([Token], BR.RuleLabel)] 
-           -> Bool -> Int -> Int -> Tensor -> [TL.Text] 
-           -> IO (Params, [(Float, Float)], [TL.Text])
-trainModel device hyperParams trainData validData biDirectional iter numberOfBatch learningRate frequentWords = do
+           -> Bool -> Int -> Int -> Tensor
+           -> IO (Params, [(Float, Float)])
+trainModel device hyperParams trainData validData biDirectional iter numberOfBatch learningRate = do
   initModel <- sample hyperParams
   let optimizer = mkAdam 0 0.9 0.999 (flattenParameters initModel)
 
@@ -352,8 +351,8 @@ trainModel device hyperParams trainData validData biDirectional iter numberOfBat
   case bestSoFar of
     Just (bestLoss, bestEpoch, bestModel) -> do
       putStrLn $ "Keeping the model from epoch " ++ show bestEpoch ++ " (validLoss " ++ show bestLoss ++ ")"
-      return (bestModel, lossesPair, frequentWords)
-    Nothing -> return (trainedModel, lossesPair, frequentWords)
+      return (bestModel, lossesPair)
+    Nothing -> return (trainedModel, lossesPair)
 
 -- ============================================
 -- 評価関連の関数
@@ -1107,8 +1106,6 @@ main = do
                   case dttruleToRuleLabel dttRule of
                     Just ruleLabel -> Just (judgment, ruleLabel)
                     Nothing -> Nothing) filteredDataset
-      wordList = concatMap (getConstantSymbolsFromJudgment . fst) dataset
-      frequentWords = getFrequentConstantSymbols wordList
       -- トークン列に変換
       constructorData = map (\(judgment, _) -> splitJudgment judgment delimiterToken) dataset
       ruleList = map snd dataset
@@ -1231,12 +1228,12 @@ main = do
   putStrLn $ "Run config saved to: " ++ (newFolderPath </> "config.json")
   -- With --reuse the model is taken from an earlier run, so training and
   -- saving are skipped and only the proof search evaluation is redone.
-  (modelFileName, frequentWordsFileName) <- case reuseDir of
+  modelFileName <- case reuseDir of
     Just d -> do
       putStrLn ""
       putStrLn "=== Phase 3-4: Skipped (reusing an existing model) ==="
       putStrLn $ "Reusing model from: " ++ d
-      return (d </> "seq-class.model", d </> "frequentWords.bin")
+      return (d </> "seq-class.model")
     Nothing -> do
       -- ============================================
       -- Phase 3: Training the model
@@ -1252,7 +1249,7 @@ main = do
       startTime <- Time.getCurrentTime
       putStrLn $ "Training started at: " ++ show startTime
 
-      (trainedModel, lossesPair, frequentWords') <- trainModel device hyperParams trainDataShaped validData biDirectional iter numberOfBatch learningRate frequentWords
+      (trainedModel, lossesPair) <- trainModel device hyperParams trainDataShaped validData biDirectional iter numberOfBatch learningRate
 
       endTime <- Time.getCurrentTime
       let trainingDuration = Time.diffUTCTime endTime startTime
@@ -1266,17 +1263,14 @@ main = do
 
 
       let modelFileName = newFolderPath </> "seq-class.model"
-          frequentWordsFileName = newFolderPath </> "frequentWords.bin"
           graphFileName = newFolderPath </> "graph-seq-class.png"
           (losses, validLosses) = unzip lossesPair
           learningCurveTitle = "JSeM: bi=" ++ show biDirectional ++ " h=" ++ show hiddenSize
 
       saveParams trainedModel modelFileName
-      B.writeFile frequentWordsFileName (encode frequentWords')
       drawLearningCurve graphFileName learningCurveTitle [("training", reverse losses), ("validation", reverse validLosses)]
 
       putStrLn $ "Model saved to: " ++ modelFileName
-      putStrLn $ "FrequentWords saved to: " ++ frequentWordsFileName
       putStrLn $ "Learning curve saved to: " ++ graphFileName
 
       -- 以降の成果物保存場所の案内
@@ -1287,7 +1281,7 @@ main = do
       evalResult <- evaluateModel device trainedModel testData biDirectional
       saveEvaluationReport newFolderPath evalResult allLabels
       putStrLn $ "Classification Accuracy: " ++ show (erAccuracy evalResult)
-      return (modelFileName, frequentWordsFileName)
+      return modelFileName
   
   when trainOnly $ do
     putStrLn ""
@@ -1305,11 +1299,6 @@ main = do
   putStrLn "Loading saved model..."
   emptyModel <- sample hyperParams
   loadedModel <- loadParams emptyModel modelFileName
-  frequentWordsEither <-
-    (decode <$> B.readFile frequentWordsFileName) :: IO (Either PeekException [TL.Text])
-  loadedFrequentWords <- case frequentWordsEither of
-    Left err -> error $ "Failed to decode frequentWords: " ++ show err
-    Right ws -> return ws
   putStrLn "Model loaded successfully."
 
   -- テスト問題に対して証明探索を実行（クエリと証明木も保存）

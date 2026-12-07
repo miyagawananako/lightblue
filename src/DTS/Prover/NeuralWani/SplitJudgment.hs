@@ -5,7 +5,6 @@
 module DTS.Prover.NeuralWani.SplitJudgment
     ( loadActionsFromBinary
     , getConstantSymbolsFromJudgment
-    , getFrequentConstantSymbols
     , Token(..)
     , splitJudgment
     , DelimiterToken(..)
@@ -21,9 +20,8 @@ import qualified DTS.Prover.Wani.BackwardRules as BR
 import qualified Data.ByteString as B --bytestring
 import qualified Data.Text.Lazy as T  --text
 import Data.Store (decode)
-import qualified Data.Map.Strict as Map
 import qualified Data.List as List
-import Data.Ord
+import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import GHC.Generics
 import qualified Data.DList as DL
@@ -83,12 +81,6 @@ getConstantSymbolsFromJudgment judgment =
               getConstantSymbolsFromPreterms (U.contxt judgment) ++
               getConstantSymbolsFromPreterm (U.typ judgment)
 
-getFrequentConstantSymbols :: [T.Text] -> [T.Text]
-getFrequentConstantSymbols frequentWords = take 31 $ map fst $ List.sortOn (Down . snd) $ Map.toList constantSymbolsFreqMap
-  where
-    constantSymbolsFreqMap :: Map.Map T.Text Int
-    constantSymbolsFreqMap = foldr (\word acc -> Map.insertWith (+) word 1 acc) Map.empty frequentWords
-
 data Token =  FST | SND | COMMA | EOPair | EOPre | EOSig | EOCon | EOTerm | EOTyp | LPAREN | RPAREN | SEP
             | Word1 | Word2 | Word3 | Word4 | Word5 | Word6 | Word7 | Word8 | Word9 | Word10 | Word11 | Word12 | Word13 | Word14 | Word15 | Word16 | Word17 | Word18 | Word19 | Word20 | Word21 | Word22 | Word23 | Word24 | Word25 | Word26 | Word27 | Word28 | Word29 | Word30 | Word31 | UNKNOWN
             | Var'0 | Var'1 | Var'2 | Var'3 | Var'4 | Var'5 | Var'6 | Var'unknown
@@ -122,14 +114,14 @@ selectorToTokenDL s = case s of
 
 data DelimiterToken = Paren | Sep | Eo | Unused deriving (Show, Eq, Enum, Bounded, Ord, Generic, Read)
 
--- | 頻出語からトークンへのマッピング型
+-- | 定数記号からトークンへのマッピング型
 type WordMap = Map.Map T.Text Token
 
--- | 頻出語リストからWordMapを構築する関数（事前に一度だけ実行）
+-- | 定数記号のリストからWordMapを構築する関数（事前に一度だけ実行）
 -- O(n log n)で構築し、後のルックアップをO(log n)にする
 buildWordMap :: [T.Text] -> WordMap
-buildWordMap frequentWords = 
-  Map.fromList $ zip frequentWords wordTokens
+buildWordMap symbols = 
+  Map.fromList $ zip symbols wordTokens
   where
     wordTokens = [Word1, Word2, Word3, Word4, Word5, Word6, Word7, Word8, Word9, Word10,
                   Word11, Word12, Word13, Word14, Word15, Word16, Word17, Word18, Word19, Word20,
