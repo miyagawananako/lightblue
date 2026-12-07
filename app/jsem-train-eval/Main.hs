@@ -34,6 +34,7 @@ import qualified Data.ByteString as B     --bytestring
 import Data.Store (Store, encode, decode)
 import qualified GHC.Generics as G
 import Data.Ord (Down(..))
+import Text.Read (readMaybe)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.List as List
@@ -892,6 +893,13 @@ takeProblemsOption ("--problems":ps:rest) = let (m, r) = takeProblemsOption rest
 takeProblemsOption (x:rest) = let (m, r) = takeProblemsOption rest in (m, x:r)
 takeProblemsOption [] = (Nothing, [])
 
+-- | Names the option in the message; a bare read only says "no parse", which
+-- in a run script does not say which flag was mistyped.
+readOption :: Read a => String -> String -> a
+readOption name s = case readMaybe s of
+  Just v -> v
+  Nothing -> error $ name ++ " takes a number: " ++ s
+
 takeLlmTrainOption :: [String] -> (Maybe (FilePath, FilePath, FilePath), [String])
 takeLlmTrainOption ("--llm-train":ps:rest) = let (m, r) = takeLlmTrainOption rest
                                             in (maybe (Just (parse ps)) Just m, r)
@@ -903,7 +911,7 @@ takeLlmTrainOption [] = (Nothing, [])
 
 takeSubsampleOption :: [String] -> (Maybe Double, [String])
 takeSubsampleOption ("--subsample":r:rest) = let (m, rs) = takeSubsampleOption rest
-                                             in (maybe (Just (read r)) Just m, rs)
+                                             in (maybe (Just (readOption "--subsample" r)) Just m, rs)
 takeSubsampleOption (x:rest) = let (m, r) = takeSubsampleOption rest in (m, x:r)
 takeSubsampleOption [] = (Nothing, [])
 
@@ -911,14 +919,14 @@ takeBalanceOption :: [String] -> (Maybe (Int, Int), [String])
 takeBalanceOption ("--balance":b:rest) = let (m, r) = takeBalanceOption rest
                                          in (maybe (Just (parse b)) Just m, r)
   where parse c = case List.splitOn "," c of
-          [lo, hi] -> (read lo, read hi)
+          [lo, hi] -> (readOption "--balance" lo, readOption "--balance" hi)
           _ -> error $ "--balance takes <min>,<max>: " ++ c
 takeBalanceOption (x:rest) = let (m, r) = takeBalanceOption rest in (m, x:r)
 takeBalanceOption [] = (Nothing, [])
 
 takeMaxTestCasesOption :: [String] -> (Maybe Int, [String])
 takeMaxTestCasesOption ("--maxtestcases":n:rest) = let (m, r) = takeMaxTestCasesOption rest
-                                                   in (maybe (Just (read n)) Just m, r)
+                                                   in (maybe (Just (readOption "--maxtestcases" n)) Just m, r)
 takeMaxTestCasesOption (x:rest) = let (m, r) = takeMaxTestCasesOption rest in (m, x:r)
 takeMaxTestCasesOption [] = (Nothing, [])
 
