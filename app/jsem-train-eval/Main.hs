@@ -277,14 +277,14 @@ trainModel device hyperParams trainData validData biDirectional iter numberOfBat
   initModel <- sample hyperParams
   let optimizer = mkAdam 0 0.9 0.999 (flattenParameters initModel)
 
-  ((trainedModel), lossesPair) <- mapAccumM [1..iter] (initModel) $ \epoc (model) -> do
+  ((trainedModel, bestSoFar), lossesPair) <- mapAccumM [1..iter] (initModel, Nothing) $ \epoc (model, best) -> do
     shuffledTrainData <- shuffleM trainData
     let batchedTrainData = List.chunksOf numberOfBatch shuffledTrainData
         batchedTrainData' = if length (last batchedTrainData) < numberOfBatch
                           then init batchedTrainData
                           else batchedTrainData
 
-    ((trainedModel', _), lossPair) <- mapAccumM batchedTrainData' (model, 0 :: Int) $ \dataList (mdl, i) -> do
+    ((trainedModel', _), batchLosses) <- mapAccumM batchedTrainData' (model, 0 :: Int) $ \dataList (mdl, i) -> do
       performGC
       (sumLoss', losses) <- mapAccumM dataList (0 :: Tensor) $ \dat (accumulatedLoss) -> do
         let output' = forward device mdl (fst dat) biDirectional
@@ -298,27 +298,37 @@ trainModel device hyperParams trainData validData biDirectional iter numberOfBat
       (newModel, _) <- update mdl optimizer sumLoss' learningRate
       performGC
 
-      validLosses <- forM validData $ \dataPoint -> do
-        let validOutput' = forward device mdl (fst dataPoint) biDirectional
-        performGC
-        let groundTruthIndex' = toDevice device (asTensor [(fromEnum $ snd dataPoint) :: Int])
-            validLossValue = (asValue (nllLoss' groundTruthIndex' validOutput')) :: Float
-        return validLossValue
+      let trainLoss = sum losses / fromIntegral (length losses)
+      print $ "epoch " ++ show epoc ++ " i " ++ show i ++ " trainingLoss " ++ show trainLoss
+      return ((newModel, i + 1), trainLoss)
 
-      let validLoss = sum validLosses / fromIntegral (length validLosses)
-          trainLoss = sum losses / fromIntegral (length losses)
-      print $ "epoch " ++ show epoc ++ " i " ++ show i ++ " trainingLoss " ++ show trainLoss ++ " validLoss " ++ show validLoss
-      return ((newModel, i + 1), (trainLoss, validLoss))
+    -- Once an epoch, on the model it ends with. Run per batch, as it was, this
+    -- costs a pass over validData for every batch of every epoch.
+    validLosses <- forM validData $ \dataPoint -> do
+      let validOutput' = forward device trainedModel' (fst dataPoint) biDirectional
+      performGC
+      let groundTruthIndex' = toDevice device (asTensor [(fromEnum $ snd dataPoint) :: Int])
+          validLossValue = (asValue (nllLoss' groundTruthIndex' validOutput')) :: Float
+      return validLossValue
 
-    let (trainLoss', validLoss') = unzip lossPair
-        avgTrainLoss = sum trainLoss' / fromIntegral (length trainLoss')
-        avgValidLoss = sum validLoss' / fromIntegral (length validLoss')
+    let avgTrainLoss = sum batchLosses / fromIntegral (length batchLosses)
+        avgValidLoss = sum validLosses / fromIntegral (length validLosses)
     putStrLn $ "epoch " ++ show epoc ++ " avgTrainLoss " ++ show avgTrainLoss ++ " avgValidLoss " ++ show avgValidLoss
     putStrLn "----------------"
 
-    return (trainedModel', (avgTrainLoss, avgValidLoss))
+    let best' = case best of
+          Just (bestLoss, _, _) | bestLoss <= avgValidLoss -> best
+          _ -> Just (avgValidLoss, epoc, trainedModel')
+    return ((trainedModel', best'), (avgTrainLoss, avgValidLoss))
 
-  return (trainedModel, lossesPair, frequentWords)
+  -- The epoch with the lowest validation loss, not the last one: a smaller
+  -- training set reaches its best epoch sooner, so the points of a learning
+  -- curve would otherwise not be comparable.
+  case bestSoFar of
+    Just (bestLoss, bestEpoch, bestModel) -> do
+      putStrLn $ "Keeping the model from epoch " ++ show bestEpoch ++ " (validLoss " ++ show bestLoss ++ ")"
+      return (bestModel, lossesPair, frequentWords)
+    Nothing -> return (trainedModel, lossesPair, frequentWords)
 
 -- ============================================
 -- 評価関連の関数
