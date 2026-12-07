@@ -40,7 +40,7 @@ import qualified Data.List as List
 import qualified Data.List.Split as List
 import System.Environment (getArgs)
 import System.Process (readProcessWithExitCode)
-import System.Exit (ExitCode(..))
+import System.Exit (ExitCode(..), exitSuccess)
 import System.IO (hSetBuffering, stdout, BufferMode(..))
 import System.Mem (performGC, performMajorGC)
 import Text.Printf (printf)
@@ -242,15 +242,40 @@ smoothData splittedData threshold = smoothData' splittedData [] [] []
       smoothData' remainingData (trainDataAcc ++ trainData) (validDataAcc ++ validData) (testDataAcc ++ testData)
 
 -- | The (tokens, rule) pairs a set of problems contributes to the classifier.
--- Same filtering as the JSeM path: backward rules only, formation rules dropped.
-toTokenRulePairs :: DelimiterToken -> [JSeMProblemData] -> [([Token], BR.RuleLabel)]
-toTokenRulePairs delimiterToken problems =
+-- Same filtering as the JSeM path: backward rules only, formation rules
+-- dropped unless includeFormation.
+toTokenRulePairs :: DelimiterToken -> Bool -> [JSeMProblemData] -> [([Token], BR.RuleLabel)]
+toTokenRulePairs delimiterToken includeFormation problems =
   [ (splitJudgment judgment delimiterToken, ruleLabel)
   | (judgment, dttRule) <- concatMap jspJudgmentRules problems
   , dttRule `elem` backwardRules
-  , dttRule `notElem` formationRules
+  , includeFormation || dttRule `notElem` formationRules
   , Just ruleLabel <- [dttruleToRuleLabel dttRule]
   ]
+
+-- | Shape the training set label by label: keep a share of each label, then cut
+-- the frequent labels to cap and repeat the rare ones up to floor'. Both steps
+-- are deterministic, so a smaller share is a subset of a larger one and a run
+-- can be repeated exactly.
+shapeTrainData :: Maybe Double -> Maybe (Int, Int) -> [([Token], BR.RuleLabel)]
+               -> IO [([Token], BR.RuleLabel)]
+shapeTrainData Nothing Nothing dataset = return dataset
+shapeTrainData share limits dataset = do
+  byLabel <- splitByLabel dataset
+  return $ concatMap (balance . thin . snd) byLabel
+  where
+    thin xs = case share of
+      Nothing -> xs
+      Just rate -> stride (max 1 (round (rate * fromIntegral (length xs)))) xs
+    balance xs = case limits of
+      Nothing -> xs
+      Just (floor', cap) -> let kept = take (max 1 cap) xs
+                            in take (max (length kept) floor') (cycle kept)
+    -- Spread the kept elements over the whole label instead of taking a prefix,
+    -- which would be the first problems of the file only.
+    stride n xs = let len = length xs
+                  in [x | (i, x) <- zip [0 :: Int ..] xs
+                        , (i * n) `div` len /= ((i + 1) * n) `div` len]
 
 -- | JSeM問題をシャッフルして分割する関数（問題単位で分割）
 splitJSeMProblems :: [JSeMProblemData] -> IO ([JSeMProblemData], [JSeMProblemData])
@@ -877,6 +902,27 @@ takeLlmTrainOption ("--llm-train":ps:rest) = let (m, r) = takeLlmTrainOption res
 takeLlmTrainOption (x:rest) = let (m, r) = takeLlmTrainOption rest in (m, x:r)
 takeLlmTrainOption [] = (Nothing, [])
 
+takeSubsampleOption :: [String] -> (Maybe Double, [String])
+takeSubsampleOption ("--subsample":r:rest) = let (m, rs) = takeSubsampleOption rest
+                                             in (maybe (Just (read r)) Just m, rs)
+takeSubsampleOption (x:rest) = let (m, r) = takeSubsampleOption rest in (m, x:r)
+takeSubsampleOption [] = (Nothing, [])
+
+takeBalanceOption :: [String] -> (Maybe (Int, Int), [String])
+takeBalanceOption ("--balance":b:rest) = let (m, r) = takeBalanceOption rest
+                                         in (maybe (Just (parse b)) Just m, r)
+  where parse c = case List.splitOn "," c of
+          [lo, hi] -> (read lo, read hi)
+          _ -> error $ "--balance takes <min>,<max>: " ++ c
+takeBalanceOption (x:rest) = let (m, r) = takeBalanceOption rest in (m, x:r)
+takeBalanceOption [] = (Nothing, [])
+
+takeMaxTestCasesOption :: [String] -> (Maybe Int, [String])
+takeMaxTestCasesOption ("--maxtestcases":n:rest) = let (m, r) = takeMaxTestCasesOption rest
+                                                   in (maybe (Just (read n)) Just m, r)
+takeMaxTestCasesOption (x:rest) = let (m, r) = takeMaxTestCasesOption rest in (m, x:r)
+takeMaxTestCasesOption [] = (Nothing, [])
+
 main :: IO ()
 main = do
   -- Progress lines go to a log file in background runs; without line
@@ -887,10 +933,20 @@ main = do
       (timeLimitsOpt, args2) = takeTimeLimitsOption args1
       (cacheScopeOpt, args3) = takeCacheScopeOption args2
       (problemsOpt, args4) = takeProblemsOption args3
-      (llmTrainOpt, args0) = takeLlmTrainOption args4
+      (llmTrainOpt, args5) = takeLlmTrainOption args4
+      (subsampleOpt, args6) = takeSubsampleOption args5
+      (balanceOpt, args7) = takeBalanceOption args6
+      (maxTestCasesOpt, args0) = takeMaxTestCasesOption args7
       cacheScope = maybe CachePerTimeLimit id cacheScopeOpt
       timeLimits = maybe [30000, 60000, 90000] id timeLimitsOpt
+      maxTestCases = maybe 50 id maxTestCasesOpt
       saveSearchLogs = "--searchlog" `elem` args0
+      -- Phase 5 costs a proof search per problem per time limit, which is not
+      -- worth running while only the classifier is being measured.
+      trainOnly = "--train-only" `elem` args0
+      -- Trained on --llm-train and not evaluating the search: JSeM is unused.
+      skipJSeM = llmTrainOpt /= Nothing && trainOnly
+      includeFormation = "--include-formation" `elem` args0
       -- --sequential / --concurrent choose how wani runs independently of
       -- logging, so timings can be taken sequentially without the cost of
       -- writing a log. Neither given keeps wani's default.
@@ -898,7 +954,8 @@ main = do
         | "--sequential" `elem` args0 = Just False
         | "--concurrent" `elem` args0 = Just True
         | otherwise = Nothing
-      args = filter (`notElem` ["--searchlog", "--sequential", "--concurrent"]) args0
+      args = filter (`notElem` ["--searchlog", "--sequential", "--concurrent",
+                                "--train-only", "--include-formation"]) args0
 
   when ("--sequential" `elem` args0 && "--concurrent" `elem` args0) $
     error "--sequential and --concurrent cannot be given together"
@@ -959,6 +1016,7 @@ main = do
           , ""
           , "Arguments:"
           , "  jsemDataPath  : String - Path to JSeMProblemData binary file (created by collectTypeCheckTrees-exe)"
+          , "                           Not read with --llm-train and --train-only; pass - there"
           , "  biDirectional : Bool   - Use bidirectional LSTM"
           , "  embDim        : Int    - Embedding dimension"
           , "  hiddenSize    : Int    - Hidden layer size"
@@ -974,6 +1032,11 @@ main = do
           , "Options:"
           , "  --reuse <dir> : Evaluate the model, word map and test cases in <dir> instead of training"
           , "  --llm-train <train.bin,valid.bin,test.bin> : Train on these three subsets instead of splitting jsemDataPath"
+          , "  --subsample <rate>    : Keep this share of each rule's training pairs (for a learning curve)"
+          , "  --balance <min>,<max> : Cut each rule's training pairs to <max> and repeat them up to <min>"
+          , "  --include-formation   : Keep the formation rules as labels (they are dropped by default)"
+          , "  --train-only          : Stop after training and classification; skip the proof search"
+          , "  --maxtestcases <n>    : Problems to evaluate in the proof search (default: 50)"
           , "  --timelimits <ms,...> : Time limits to evaluate, comma separated (default: 30000,60000,90000)"
           , "  --cachescope <s>      : Lifetime of the NeuralWani prediction cache: problem or timelimit (default: timelimit)"
           , "  --problems <id,...>   : Evaluate only these JSeM ids, keeping their test case numbers (default: all)"
@@ -989,15 +1052,18 @@ main = do
   -- Phase 1: JSeMProblemDataの読み込み
   -- ============================================
   putStrLn "=== Phase 1: Loading JSeMProblemData ==="
-  putStrLn $ "Loading from: " ++ jsemDataPath
-  
-  -- ディレクトリかファイルかを判定
-  isDir <- doesDirectoryExist jsemDataPath
-  if isDir
-    then putStrLn "Detected directory: loading per-file data..."
-    else putStrLn "Detected file: loading all-in-one data..."
-  
-  allProblems <- loadJSeMProblemsFromFile jsemDataPath
+  allProblems <- if skipJSeM
+    then do
+      putStrLn "Skipped: --llm-train with --train-only never uses JSeM"
+      return []
+    else do
+      putStrLn $ "Loading from: " ++ jsemDataPath
+      -- ディレクトリかファイルかを判定
+      isDir <- doesDirectoryExist jsemDataPath
+      putStrLn $ if isDir
+        then "Detected directory: loading per-file data..."
+        else "Detected file: loading all-in-one data..."
+      loadJSeMProblemsFromFile jsemDataPath
   
   putStrLn $ "Loaded " ++ show (length allProblems) ++ " JSeM problems"
   let loadedJSeMCount = Set.size $ Set.fromList $ map jspJsemId allProblems
@@ -1014,11 +1080,15 @@ main = do
   putStrLn "=== Phase 2: Preprocessing and Splitting Data ==="
   
   let delimiterToken = Eo
-      isIncludeF = False
+      isIncludeF = includeFormation
       isOnlyBackwardRules = True
   
   -- JSeM問題単位で分割（分類モデル学習元 / 証明探索評価用）
-  (modelSourceProblems, proofSearchTestProblems) <- splitJSeMProblems problemsWithQuery
+  -- With an external training set the classifier never sees JSeM, so none of
+  -- it has to be held out of the proof search evaluation.
+  (modelSourceProblems, proofSearchTestProblems) <- case llmTrainOpt of
+    Just _ -> return ([], problemsWithQuery)
+    Nothing -> splitJSeMProblems problemsWithQuery
   putStrLn $ "Model-source problems (for classification train/valid/test): " ++ show (length modelSourceProblems)
   putStrLn $ "Proof-search test problems (for NeuralWani eval): " ++ show (length proofSearchTestProblems)
 
@@ -1060,7 +1130,7 @@ main = do
       putStrLn "Externally split data given (--llm-train); the JSeM split and threshold are unused"
       let loadSubset name path = do
             problems <- loadJSeMProblemsFromFile path
-            let pairs = toTokenRulePairs delimiterToken problems
+            let pairs = toTokenRulePairs delimiterToken isIncludeF problems
             putStrLn $ "  " ++ name ++ ": " ++ show (length problems) ++ " problems, "
                        ++ show (length pairs) ++ " pairs from " ++ path
             putStrLn $ "    rule distribution: " ++ show (countRule (map snd pairs))
@@ -1072,6 +1142,11 @@ main = do
   putStrLn $ "Training data (judgment-rule pairs): " ++ show (length trainData)
   putStrLn $ "Validation data (judgment-rule pairs): " ++ show (length validData)
   putStrLn $ "Test data (judgment-rule pairs): " ++ show (length testData)
+
+  trainDataShaped <- shapeTrainData subsampleOpt balanceOpt trainData
+  when (subsampleOpt /= Nothing || balanceOpt /= Nothing) $ do
+    putStrLn $ "Training data after shaping: " ++ show (length trainDataShaped)
+    putStrLn $ "Rule distribution: " ++ show (countRule (map snd trainDataShaped))
   
   -- ============================================
   -- Model settings and output directory (needed by both paths)
@@ -1131,6 +1206,11 @@ main = do
         , "  " ++ jstr "epochs"        ++ ": " ++ show iter ++ ","
         , "  " ++ jstr "maxDepth"      ++ ": " ++ show maxDepth ++ ","
         , "  " ++ jstr "threshold"     ++ ": " ++ jmaybe threshold ++ ","
+        , "  " ++ jstr "subsample"     ++ ": " ++ maybe "null" show subsampleOpt ++ ","
+        , "  " ++ jstr "balance"       ++ ": " ++ maybe "null" (\(lo, hi) -> "[" ++ show lo ++ "," ++ show hi ++ "]") balanceOpt ++ ","
+        , "  " ++ jstr "includeFormation" ++ ": " ++ jbool includeFormation ++ ","
+        , "  " ++ jstr "trainOnly"     ++ ": " ++ jbool trainOnly ++ ","
+        , "  " ++ jstr "maxTestCases"  ++ ": " ++ show maxTestCases ++ ","
         , "  " ++ jstr "topK"          ++ ": " ++ jmaybe topK ++ ","
         , "  " ++ jstr "timeLimits"    ++ ": " ++ show timeLimits ++ ","
         , "  " ++ jstr "cacheScope"    ++ ": " ++ jstr (showCacheScope cacheScope) ++ ","
@@ -1172,7 +1252,7 @@ main = do
       startTime <- Time.getCurrentTime
       putStrLn $ "Training started at: " ++ show startTime
 
-      (trainedModel, lossesPair, frequentWords') <- trainModel device hyperParams trainData validData biDirectional iter numberOfBatch learningRate frequentWords
+      (trainedModel, lossesPair, frequentWords') <- trainModel device hyperParams trainDataShaped validData biDirectional iter numberOfBatch learningRate frequentWords
 
       endTime <- Time.getCurrentTime
       let trainingDuration = Time.diffUTCTime endTime startTime
@@ -1209,6 +1289,12 @@ main = do
       putStrLn $ "Classification Accuracy: " ++ show (erAccuracy evalResult)
       return (modelFileName, frequentWordsFileName)
   
+  when trainOnly $ do
+    putStrLn ""
+    putStrLn "=== Phase 5: Skipped (--train-only) ==="
+    putStrLn $ "All results saved to: " ++ newFolderPath
+    exitSuccess
+
   -- ============================================
   -- Phase 5: 証明探索による速度評価（時間制限 30000/60000/90000 を試す）
   -- ============================================
@@ -1227,7 +1313,6 @@ main = do
   putStrLn "Model loaded successfully."
 
   -- テスト問題に対して証明探索を実行（クエリと証明木も保存）
-  let maxTestCases = 50  -- 最大テストケース数
 
   -- Reuse the very test cases of the run being reused, otherwise the
   -- freshly shuffled split would not be comparable with it.
