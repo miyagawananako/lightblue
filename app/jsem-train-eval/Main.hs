@@ -241,6 +241,17 @@ smoothData splittedData threshold = smoothData' splittedData [] [] []
           (validData, testData) = splitAt (length restData * 5 `div` 10) restData
       smoothData' remainingData (trainDataAcc ++ trainData) (validDataAcc ++ validData) (testDataAcc ++ testData)
 
+-- | The (tokens, rule) pairs a set of problems contributes to the classifier.
+-- Same filtering as the JSeM path: backward rules only, formation rules dropped.
+toTokenRulePairs :: DelimiterToken -> [JSeMProblemData] -> [([Token], BR.RuleLabel)]
+toTokenRulePairs delimiterToken problems =
+  [ (splitJudgment judgment delimiterToken, ruleLabel)
+  | (judgment, dttRule) <- concatMap jspJudgmentRules problems
+  , dttRule `elem` backwardRules
+  , dttRule `notElem` formationRules
+  , Just ruleLabel <- [dttruleToRuleLabel dttRule]
+  ]
+
 -- | JSeM問題をシャッフルして分割する関数（問題単位で分割）
 splitJSeMProblems :: [JSeMProblemData] -> IO ([JSeMProblemData], [JSeMProblemData])
 splitJSeMProblems problems = do
@@ -847,6 +858,15 @@ takeProblemsOption ("--problems":ps:rest) = let (m, r) = takeProblemsOption rest
 takeProblemsOption (x:rest) = let (m, r) = takeProblemsOption rest in (m, x:r)
 takeProblemsOption [] = (Nothing, [])
 
+takeLlmTrainOption :: [String] -> (Maybe (FilePath, FilePath, FilePath), [String])
+takeLlmTrainOption ("--llm-train":ps:rest) = let (m, r) = takeLlmTrainOption rest
+                                            in (maybe (Just (parse ps)) Just m, r)
+  where parse c = case List.splitOn "," c of
+          [tr, va, te] -> (tr, va, te)
+          _ -> error $ "--llm-train takes three comma separated paths: " ++ c
+takeLlmTrainOption (x:rest) = let (m, r) = takeLlmTrainOption rest in (m, x:r)
+takeLlmTrainOption [] = (Nothing, [])
+
 main :: IO ()
 main = do
   -- Progress lines go to a log file in background runs; without line
@@ -856,7 +876,8 @@ main = do
   let (reuseDir, args1) = takeReuseOption rawArgs
       (timeLimitsOpt, args2) = takeTimeLimitsOption args1
       (cacheScopeOpt, args3) = takeCacheScopeOption args2
-      (problemsOpt, args0) = takeProblemsOption args3
+      (problemsOpt, args4) = takeProblemsOption args3
+      (llmTrainOpt, args0) = takeLlmTrainOption args4
       cacheScope = maybe CachePerTimeLimit id cacheScopeOpt
       timeLimits = maybe [30000, 60000, 90000] id timeLimitsOpt
       saveSearchLogs = "--searchlog" `elem` args0
@@ -942,6 +963,7 @@ main = do
           , ""
           , "Options:"
           , "  --reuse <dir> : Evaluate the model, word map and test cases in <dir> instead of training"
+          , "  --llm-train <train.bin,valid.bin,test.bin> : Train on these three subsets instead of splitting jsemDataPath"
           , "  --timelimits <ms,...> : Time limits to evaluate, comma separated (default: 30000,60000,90000)"
           , "  --cachescope <s>      : Lifetime of the NeuralWani prediction cache: problem or timelimit (default: timelimit)"
           , "  --problems <id,...>   : Evaluate only these JSeM ids, keeping their test case numbers (default: all)"
@@ -1018,8 +1040,24 @@ main = do
   putStrLn $ "Rule distribution: " ++ show countedRules
   
   -- 学習データ（Token, RuleLabel）を分割
-  splitedData <- splitByLabel (zip constructorData ruleList)
-  (trainData, validData, testData) <- smoothData splitedData threshold
+  -- With --llm-train the three subsets are read as they are: they were split
+  -- over whole problems, so that pairs of one proof tree stay in one subset.
+  (trainData, validData, testData) <- case llmTrainOpt of
+    Nothing -> do
+      splitedData <- splitByLabel (zip constructorData ruleList)
+      smoothData splitedData threshold
+    Just (trainPath, validPath, testPath) -> do
+      putStrLn "Externally split data given (--llm-train); the JSeM split and threshold are unused"
+      let loadSubset name path = do
+            problems <- loadJSeMProblemsFromFile path
+            let pairs = toTokenRulePairs delimiterToken problems
+            putStrLn $ "  " ++ name ++ ": " ++ show (length problems) ++ " problems, "
+                       ++ show (length pairs) ++ " pairs from " ++ path
+            putStrLn $ "    rule distribution: " ++ show (countRule (map snd pairs))
+            return pairs
+      (,,) <$> loadSubset "train" trainPath
+           <*> loadSubset "valid" validPath
+           <*> loadSubset "test"  testPath
   
   putStrLn $ "Training data (judgment-rule pairs): " ++ show (length trainData)
   putStrLn $ "Validation data (judgment-rule pairs): " ++ show (length validData)
@@ -1072,6 +1110,7 @@ main = do
         [ "{"
         , "  " ++ jstr "reusedModel"   ++ ": " ++ maybe "null" jstr reuseDir ++ ","
         , "  " ++ jstr "jsemDataPath"  ++ ": " ++ jstr jsemDataPath ++ ","
+        , "  " ++ jstr "llmTrain"      ++ ": " ++ maybe "null" (\(tr, va, te) -> "[" ++ List.intercalate "," (map jstr [tr, va, te]) ++ "]") llmTrainOpt ++ ","
         , "  " ++ jstr "biDirectional" ++ ": " ++ (if bi then "true" else "false") ++ ","
         , "  " ++ jstr "embDim"        ++ ": " ++ show emb ++ ","
         , "  " ++ jstr "hiddenSize"    ++ ": " ++ show h ++ ","
