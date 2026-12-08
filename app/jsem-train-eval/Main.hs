@@ -300,22 +300,22 @@ trainModel :: Device -> HypParams -> [([Token], BR.RuleLabel)] -> [([Token], BR.
            -> IO (Params, [(Float, Float)])
 trainModel device hyperParams trainData validData biDirectional iter numberOfBatch learningRate = do
   initModel <- sample hyperParams
-  let optimizer = mkAdam 0 0.9 0.999 (flattenParameters initModel)
+  let initOptimizer = mkAdam 0 0.9 0.999 (flattenParameters initModel)
 
-  ((trainedModel, bestSoFar), lossesPair) <- mapAccumM [1..iter] (initModel, Nothing) $ \epoc (model, best) -> do
+  ((trainedModel, _, bestSoFar), lossesPair) <- mapAccumM [1..iter] (initModel, initOptimizer, Nothing) $ \epoc (model, optimizer, best) -> do
     batches <- lengthBucketedBatches numberOfBatch trainData
 
-    ((trainedModel', _), batchLosses) <- mapAccumM batches (model, 0 :: Int) $ \dataList (mdl, i) -> do
+    ((trainedModel', optimizer', _), batchLosses) <- mapAccumM batches (model, optimizer, 0 :: Int) $ \dataList (mdl, opt, i) -> do
       let output' = forwardBatch device mdl biDirectional (map fst dataList)
           loss = nllLoss' (labelTensor device (map snd dataList)) output'
           trainLoss = asValue loss :: Float
-      (newModel, _) <- update mdl optimizer loss learningRate
+      (newModel, newOpt) <- update mdl opt loss learningRate
       -- GPU memory is released only when GC finalizes the tensors. A minor GC
       -- frees this batch's; the major one, which walks the whole dataset, is
       -- needed for those that outlived a minor GC, such as the old parameters.
       if i `mod` 100 == 99 then performMajorGC else performMinorGC
       print $ "epoch " ++ show epoc ++ " i " ++ show i ++ " trainingLoss " ++ show trainLoss
-      return ((newModel, i + 1), trainLoss)
+      return ((newModel, newOpt, i + 1), trainLoss)
 
     -- Once an epoch, on the model it ends with. Run per batch, as it was, this
     -- costs a pass over validData for every batch of every epoch.
@@ -327,7 +327,7 @@ trainModel device hyperParams trainData validData biDirectional iter numberOfBat
     let best' = case best of
           Just (bestLoss, _, _) | bestLoss <= avgValidLoss -> best
           _ -> Just (avgValidLoss, epoc, trainedModel')
-    return ((trainedModel', best'), (avgTrainLoss, avgValidLoss))
+    return ((trainedModel', optimizer', best'), (avgTrainLoss, avgValidLoss))
 
   -- The epoch with the lowest validation loss, not the last one: a smaller
   -- training set reaches its best epoch sooner, so the points of a learning
