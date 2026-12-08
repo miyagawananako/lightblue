@@ -43,7 +43,7 @@ import System.Environment (getArgs)
 import System.Process (readProcessWithExitCode)
 import System.Exit (ExitCode(..), exitSuccess)
 import System.IO (hSetBuffering, stdout, BufferMode(..))
-import System.Mem (performGC, performMajorGC)
+import System.Mem (performGC, performMajorGC, performMinorGC)
 import Text.Printf (printf)
 import qualified ListT
 import qualified Interface.Tree as I
@@ -80,7 +80,7 @@ import ML.Exp.Classification (showClassificationReport)
 -- プロジェクト固有のモジュール
 import DTS.Prover.NeuralWani.SplitJudgment (Token(..), splitJudgment, DelimiterToken(..), 
                                             dttruleToRuleLabel)
-import DTS.Prover.NeuralWani.Forward (HypParams(..), Params(..), forward, predictRule)
+import DTS.Prover.NeuralWani.Forward (HypParams(..), Params(..), forwardBatch, predictRule)
 
 -- ============================================
 -- データ型定義
@@ -303,41 +303,24 @@ trainModel device hyperParams trainData validData biDirectional iter numberOfBat
   let optimizer = mkAdam 0 0.9 0.999 (flattenParameters initModel)
 
   ((trainedModel, bestSoFar), lossesPair) <- mapAccumM [1..iter] (initModel, Nothing) $ \epoc (model, best) -> do
-    shuffledTrainData <- shuffleM trainData
-    let batchedTrainData = List.chunksOf numberOfBatch shuffledTrainData
-        batchedTrainData' = if length (last batchedTrainData) < numberOfBatch
-                          then init batchedTrainData
-                          else batchedTrainData
+    batches <- lengthBucketedBatches numberOfBatch trainData
 
-    ((trainedModel', _), batchLosses) <- mapAccumM batchedTrainData' (model, 0 :: Int) $ \dataList (mdl, i) -> do
-      performGC
-      (sumLoss', losses) <- mapAccumM dataList (0 :: Tensor) $ \dat (accumulatedLoss) -> do
-        let output' = forward device mdl (fst dat) biDirectional
-        performGC
-        let groundTruthIndex = toDevice device (asTensor [(fromEnum $ snd dat) :: Int])
-            loss = nllLoss' groundTruthIndex output'
-            lossValue = (asValue loss) :: Float
-            sumLoss = accumulatedLoss + loss
-        return (sumLoss, lossValue)
-
-      (newModel, _) <- update mdl optimizer sumLoss' learningRate
-      performGC
-
-      let trainLoss = sum losses / fromIntegral (length losses)
+    ((trainedModel', _), batchLosses) <- mapAccumM batches (model, 0 :: Int) $ \dataList (mdl, i) -> do
+      let output' = forwardBatch device mdl biDirectional (map fst dataList)
+          loss = nllLoss' (labelTensor device (map snd dataList)) output'
+          trainLoss = asValue loss :: Float
+      (newModel, _) <- update mdl optimizer loss learningRate
+      -- GPU memory is released only when GC finalizes the tensors. A minor GC
+      -- frees this batch's; the major one, which walks the whole dataset, is
+      -- needed for those that outlived a minor GC, such as the old parameters.
+      if i `mod` 100 == 99 then performMajorGC else performMinorGC
       print $ "epoch " ++ show epoc ++ " i " ++ show i ++ " trainingLoss " ++ show trainLoss
       return ((newModel, i + 1), trainLoss)
 
     -- Once an epoch, on the model it ends with. Run per batch, as it was, this
     -- costs a pass over validData for every batch of every epoch.
-    validLosses <- forM validData $ \dataPoint -> do
-      let validOutput' = forward device trainedModel' (fst dataPoint) biDirectional
-      performGC
-      let groundTruthIndex' = toDevice device (asTensor [(fromEnum $ snd dataPoint) :: Int])
-          validLossValue = (asValue (nllLoss' groundTruthIndex' validOutput')) :: Float
-      return validLossValue
-
+    avgValidLoss <- meanLoss device trainedModel' biDirectional validData
     let avgTrainLoss = sum batchLosses / fromIntegral (length batchLosses)
-        avgValidLoss = sum validLosses / fromIntegral (length validLosses)
     putStrLn $ "epoch " ++ show epoc ++ " avgTrainLoss " ++ show avgTrainLoss ++ " avgValidLoss " ++ show avgValidLoss
     putStrLn "----------------"
 
@@ -355,6 +338,32 @@ trainModel device hyperParams trainData validData biDirectional iter numberOfBat
       return (bestModel, lossesPair)
     Nothing -> return (trainedModel, lossesPair)
 
+-- | Batches of sequences of about the same length, in random order: a batch
+-- costs as much as its longest sequence. The shuffle before the sort decides
+-- which of the sequences of one length go together.
+lengthBucketedBatches :: Int -> [([Token], a)] -> IO [[([Token], a)]]
+lengthBucketedBatches size dataset = do
+  shuffled <- shuffleM dataset
+  shuffleM $ filter ((== size) . length) $ List.chunksOf size $ List.sortOn (length . fst) shuffled
+
+-- | Batches for evaluation. Larger ones run no faster and make cuDNN take
+-- several GB of GPU memory.
+evaluationBatches :: [([Token], a)] -> [[([Token], a)]]
+evaluationBatches = List.chunksOf 32 . List.sortOn (length . fst)
+
+labelTensor :: Device -> [BR.RuleLabel] -> Tensor
+labelTensor device labels = toDevice device (asTensor (map fromEnum labels :: [Int]))
+
+-- | The mean loss per sample.
+meanLoss :: Device -> Params -> Bool -> [([Token], BR.RuleLabel)] -> IO Float
+meanLoss device model biDirectional dataset = do
+  weighted <- forM (evaluationBatches dataset) $ \batch -> do
+    let output' = forwardBatch device model biDirectional (map fst batch)
+        loss = asValue (nllLoss' (labelTensor device (map snd batch)) output') :: Float
+    performMinorGC
+    return (loss * fromIntegral (length batch))
+  return (sum weighted / fromIntegral (length dataset))
+
 -- ============================================
 -- 評価関連の関数
 -- ============================================
@@ -362,13 +371,11 @@ trainModel device hyperParams trainData validData biDirectional iter numberOfBat
 -- | テストデータに対する予測と評価
 evaluateModel :: Device -> Params -> [([Token], BR.RuleLabel)] -> Bool -> IO EvaluationResult
 evaluateModel device model testData biDirectional = do
-  results <- forM testData $ \(tokens, groundTruthLabel) -> do
-    let output' = forward device model tokens biDirectional
-        groundTruthIndex = toDevice device (asTensor [(fromEnum groundTruthLabel) :: Int])
-        predictedClassIndex = argmax (Dim 1) KeepDim output'
-        isCorrect = groundTruthIndex == predictedClassIndex
-        predictedLabel = toEnum (asValue predictedClassIndex :: Int) :: BR.RuleLabel
-    return (predictedLabel, groundTruthLabel, isCorrect)
+  results <- fmap concat $ forM (evaluationBatches testData) $ \batch -> do
+    let output' = forwardBatch device model biDirectional (map fst batch)
+        predicted = map toEnum (asValue (argmax (Dim 1) RemoveDim output') :: [Int]) :: [BR.RuleLabel]
+    performMinorGC
+    return [ (p, gt, p == gt) | (p, (_, gt)) <- zip predicted batch ]
   
   let predictions = map (\(p, gt, _) -> (p, gt)) results
       correctFlags = map (\(_, _, correct) -> correct) results
