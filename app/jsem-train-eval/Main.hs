@@ -303,7 +303,7 @@ trainModel device hyperParams trainData validData biDirectional iter numberOfBat
   let initOptimizer = mkAdam 0 0.9 0.999 (flattenParameters initModel)
 
   ((trainedModel, _, bestSoFar), lossesPair) <- mapAccumM [1..iter] (initModel, initOptimizer, Nothing) $ \epoc (model, optimizer, best) -> do
-    batches <- lengthBucketedBatches numberOfBatch trainData
+    batches <- randomBatches numberOfBatch trainData
 
     ((trainedModel', optimizer', _), batchLosses) <- mapAccumM batches (model, optimizer, 0 :: Int) $ \dataList (mdl, opt, i) -> do
       let output' = forwardBatch device mdl biDirectional (map fst dataList)
@@ -338,13 +338,10 @@ trainModel device hyperParams trainData validData biDirectional iter numberOfBat
       return (bestModel, lossesPair)
     Nothing -> return (trainedModel, lossesPair)
 
--- | Batches of sequences of about the same length, in random order: a batch
--- costs as much as its longest sequence. The shuffle before the sort decides
--- which of the sequences of one length go together.
-lengthBucketedBatches :: Int -> [([Token], a)] -> IO [[([Token], a)]]
-lengthBucketedBatches size dataset = do
-  shuffled <- shuffleM dataset
-  shuffleM $ filter ((== size) . length) $ List.chunksOf size $ List.sortOn (length . fst) shuffled
+-- | Batches of samples drawn at random. Batches of similar lengths run about
+-- 1.5 times as fast, but tie which samples are learned together to length.
+randomBatches :: Int -> [a] -> IO [[a]]
+randomBatches size dataset = filter ((== size) . length) . List.chunksOf size <$> shuffleM dataset
 
 -- | Batches for evaluation. Larger ones run no faster and make cuDNN take
 -- several GB of GPU memory.
