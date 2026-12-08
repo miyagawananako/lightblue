@@ -4,8 +4,8 @@
 # output directory from the hyperparameters and a timestamp only, so runs that
 # differ just in --subsample cannot be told apart afterwards without this.
 #
-#   DATA_DIR=/path/to/s8 scripts/run-jsem-training.sh stage2
-#   DATA_DIR=/path/to/s8 scripts/run-jsem-training.sh stage3
+#   DATA_DIR=/path/to/s8 scripts/run-training.sh stage2
+#   DATA_DIR=/path/to/s8 scripts/run-training.sh stage3
 #
 # Stage 2 is two training runs, stage 3 is nine: start them under nohup or tmux.
 set -eu
@@ -62,7 +62,7 @@ cd "$(dirname "$0")/.."
 
 SPLIT="$DATA_DIR/train/training.bin,$DATA_DIR/valid/training.bin,$DATA_DIR/test/training.bin"
 STAMP=$(date +%Y-%m-%d_%H-%M-%S)
-RUNDIR="jsemResults/_runs/${STAGE}_${STAMP}"
+RUNDIR="llmResults/_runs/${STAGE}_${STAMP}"
 MANIFEST="$RUNDIR/manifest.tsv"
 
 train() {

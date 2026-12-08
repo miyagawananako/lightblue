@@ -1172,10 +1172,13 @@ main = do
   codeInfo <- readCodeInfo
   currentTime <- getZonedTime
   let timeString = Time.formatTime Time.defaultTimeLocale "%Y-%m-%d_%H-%M-%S" (zonedTimeToLocalTime currentTime)
-      folderName = "jsem_bi" ++ show biDirectional ++ "_s" ++ show numberOfBatch ++
+      -- The data source names the tree: a run on an external split and a run
+      -- on JSeM differ in what was learned, not in a hyperparameter.
+      (dataTag, dataLabel) = maybe ("jsem", "JSeM") (const ("llm", "LLM")) llmTrainOpt
+      folderName = dataTag ++ "_bi" ++ show biDirectional ++ "_s" ++ show numberOfBatch ++
                    "_lr" ++ show (asValue learningRate :: Float) ++ "_i" ++ show embDim ++
                    "_h" ++ show hiddenSize ++ "_layer" ++ show numOfLayers
-      baseFolderPath = "jsemResults" </> folderName </> timeString
+      baseFolderPath = (dataTag ++ "Results") </> folderName </> timeString
       -- The cache scope and allProof are part of the name: they change what
       -- is measured, and runs differing in them are otherwise indistinguishable.
       allProofName = if WB.allProof WB.statusDef then "" else "_allproof-false"
@@ -1273,7 +1276,7 @@ main = do
       let modelFileName = newFolderPath </> "seq-class.model"
           graphFileName = newFolderPath </> "graph-seq-class.png"
           (losses, validLosses) = unzip lossesPair
-          learningCurveTitle = "JSeM: bi=" ++ show biDirectional ++ " h=" ++ show hiddenSize
+          learningCurveTitle = dataLabel ++ ": bi=" ++ show biDirectional ++ " h=" ++ show hiddenSize
 
       saveParams trainedModel modelFileName
       drawLearningCurve graphFileName learningCurveTitle [("training", reverse losses), ("validation", reverse validLosses)]
