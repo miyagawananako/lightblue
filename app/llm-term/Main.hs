@@ -66,7 +66,7 @@ llmBuild concurrent plainSearch args = case args of
           (row, built) <- llmBuildOne concurrent plainSearch idx problem
           return (row, fmap ((,) object) built)
     writeFile (outDir </> "results.tsv") $ unlines $
-      List.intercalate "\t" ["idx", "name", "logic", "stage", "detail", "search", "searchTime", "trees", "buildTime", "typeCheck", "pairs", "depth9", "height", "proofDepth"]
+      List.intercalate "\t" ["idx", "name", "logic", "stage", "detail", "search", "searchTime", "trees", "buildTime", "typeCheck", "pairs", "forwardPairs", "depth9", "height", "proofDepth"]
       : map fst outcomes
     BLC.writeFile (outDir </> "accepted.jsonl") $ BLC.unlines
       [ Aeson.encode (Aeson.Object (KeyMap.union (builtFields b) object)) | (_, Just (object, b)) <- outcomes ]
@@ -91,7 +91,8 @@ data Built = Built
   , builtSearchTime :: Maybe Double
   , builtTrees      :: Int
   , builtQuery      :: DTT.ProofSearchQuery
-  , builtPairs      :: [(DTT.Judgment, QT.DTTrule)]  -- ^ of the first tree
+  , builtPairs      :: [(DTT.Judgment, QT.DTTrule)]  -- ^ of the first tree, goals only
+  , builtForward    :: Int  -- ^ nodes of the first tree left out of builtPairs as forward
   , builtDepth9     :: String
   , builtHeight     :: Int
   , builtProofDepth :: Int
@@ -103,6 +104,7 @@ builtFields b = KeyMap.fromList
   , "searchTime" .= builtSearchTime b
   , "trees" .= builtTrees b
   , "pairs" .= length (builtPairs b)
+  , "forwardPairs" .= builtForward b
   , "ruleLabels" .= Map.fromListWith (+) [ (show l, 1 :: Int) | (_, r) <- builtPairs b, Just l <- [BR.dttruleToRuleLabel r] ]
   , "query" .= builtQuery b
   , "judgmentRules" .= builtPairs b
@@ -124,7 +126,7 @@ llmBuildOne concurrent plainSearch idx problem = do
   case converted of
     Left err -> do
       putStrLn $ "not converted: " ++ err
-      return (row "not converted" err ["-", "-", "-", "-", "-", "-", "-", "-", "-"], Nothing)
+      return (row "not converted" err ["-", "-", "-", "-", "-", "-", "-", "-", "-", "-"], Nothing)
     Right el -> do
       let query = LlmTerm.elQuery el
           term = LlmTerm.elTerm el
@@ -154,25 +156,25 @@ llmBuildOne concurrent plainSearch idx problem = do
           built9 <- try $ timeout (60 * 1000000) $ do
             ts9 <- Prove.proveWithTerm buildSetting { QT.maxDepth = Just 9 } query term
             evaluate (length ts9)
-          let pairs = treePairs tree
+          let (pairs, forwardPairs) = treePairs tree
               -- Not yes/no, which read as JSeM's answers (the hypothesis or its negation is proved).
               depth9 = case built9 of
                 Left (_ :: SomeException) -> "error"
                 Right Nothing -> "timeout"
                 Right (Just 0) -> "exceeds"
                 Right (Just _) -> "fits"
-          putStrLn $ printf "tree (%d), %d pairs, depth 9: %s; plain Wani %s" (length ts) (length pairs) depth9 search
+          putStrLn $ printf "tree (%d), %d pairs (+%d forward), depth 9: %s; plain Wani %s" (length ts) (length pairs) (length forwardPairs) depth9 search
           let height = treeHeight tree
               steps = proofDepth tree
-          return ( row "tree" termText [search, searchTime, show (length ts), buildTime, typeChecked, show (length pairs), depth9, show height, show steps]
-                 , Just (Built (search <$ searched) searchSeconds (length ts) query pairs depth9 height steps) )
+          return ( row "tree" termText [search, searchTime, show (length ts), buildTime, typeChecked, show (length pairs), show (length forwardPairs), depth9, show height, show steps]
+                 , Just (Built (search <$ searched) searchSeconds (length ts) query pairs (length forwardPairs) depth9 height steps) )
         other -> do
           let detail = case other of
                 Left (e :: SomeException) -> "error: " ++ takeWhile (/= '\n') (show e)
                 Right Nothing -> "timeout"
                 _ -> "no tree"
           putStrLn $ printf "%s; plain Wani %s" detail search
-          return (row "no tree" (detail ++ ": " ++ termText) [search, searchTime, "0", buildTime, typeChecked, "0", "-", "-", "-"], Nothing)
+          return (row "no tree" (detail ++ ": " ++ termText) [search, searchTime, "0", buildTime, typeChecked, "0", "0", "-", "-", "-"], Nothing)
   where
     oneLine = map (\c -> if c `elem` ("\t\n\r" :: String) then ' ' else c)
 
@@ -196,9 +198,24 @@ proofDepth t
       DTT.Pi a b -> notProof a && notProof b
       _ -> False
 
--- | Pre-order, the same order as proofNodePairs on the NeuralWani line.
-treePairs :: I.Tree QT.DTTrule DTT.Judgment -> [(DTT.Judgment, QT.DTTrule)]
-treePairs t = (I.node t, I.ruleName t) : concatMap treePairs (I.daughters t)
+-- | Pre-order, the same order as proofNodePairs on the NeuralWani line, with the
+-- nodes Wani did not pick a rule for split off: a classifier only reorders the backward
+-- rules tried on a goal, and a node of a forward derivation (what membership returns,
+-- and the function or disjunction that piElim and disjElim take from the context) is
+-- no such choice. Returns (goal pairs, forward pairs).
+treePairs :: I.Tree QT.DTTrule DTT.Judgment -> ([(DTT.Judgment, QT.DTTrule)], [(DTT.Judgment, QT.DTTrule)])
+treePairs = go False Nothing 0
+  where
+    go inForward parent idx t = (goal ++ concatMap fst below, forward ++ concatMap snd below)
+      where
+        rule = I.ruleName t
+        pair = (I.node t, rule)
+        -- Var, Con, SigmaE and IqE only head a forward tree or a membership node, so
+        -- every child of one is forward.
+        forward' = inForward || parent `elem` map Just [QT.Var, QT.Con, QT.SigmaE, QT.IqE]
+                             || (parent `elem` map Just [QT.PiE, QT.DisjE] && idx == (0 :: Int))
+        (goal, forward) = if forward' then ([], [pair]) else ([pair], [])
+        below = zipWith (go forward' (Just rule)) [0 ..] (I.daughters t)
 
 runProveWithTree :: QT.ProofSearchSetting -> DTT.ProofSearchQuery
                  -> IO ([I.Tree QT.DTTrule DTT.Judgment], NominalDiffTime)
