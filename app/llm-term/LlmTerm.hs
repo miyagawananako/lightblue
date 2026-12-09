@@ -8,6 +8,7 @@ module LlmTerm
   , readProblems
   , elaborateProblem
   , fillEquations
+  , checkWellFormed
   , llmTermSelfTest
   ) where
 
@@ -343,6 +344,33 @@ fillEquations setting el = do
   where
     spine (DTT.App f x) = let (h, xs) = spine f in (h, xs ++ [x])
     spine m = (m, [])
+
+-- | Whether each signature type, hypothesis and the goal is a type of its own context,
+-- which neither the conversion nor the tree built from the term checks. "ok", or the
+-- parts Wani cannot form as ill:/timeout:/error: and where (sig:name, ctx:i, goal).
+checkWellFormed :: QT.ProofSearchSetting -> Elaborated -> IO String
+checkWellFormed setting el = do
+  let DTT.ProofSearchQuery sig ctx goal = elQuery el
+      formed s c sort ty = do
+        r <- try $ timeout (20 * 1000000) $ do
+          ts <- Prove.proveWithTerm setting (DTT.ProofSearchQuery s c sort) ty
+          evaluate (length ts)
+        return $ case r of
+          Left (_ :: SomeException) -> "error"
+          Right Nothing -> "timeout"
+          Right (Just 0) -> "ill"
+          Right (Just _) -> "ok"
+  -- A constant's type is a type or, for a predicate or function, a kind.
+  sigResults <- forM sig $ \(name, ty) -> do
+    asType <- formed [] [] DTT.Type ty
+    r <- if asType == "ill" then formed [] [] DTT.Kind ty else return asType
+    return ("sig:" ++ TL.unpack name, r)
+  -- A hypothesis is a type under the hypotheses before it.
+  ctxResults <- forM (zip [0 :: Int ..] ctx) $ \(i, ty) ->
+    (,) ("ctx:" ++ show i) <$> formed sig (drop (i + 1) ctx) DTT.Type ty
+  goalResult <- formed sig ctx DTT.Type goal
+  let failures = [r ++ ":" ++ where' | (where', r) <- sigResults ++ ctxResults ++ [("goal", goalResult)], r /= "ok"]
+  return (if null failures then "ok" else foldr1 (\a b -> a ++ "," ++ b) failures)
 
 -- | Applies f to the immediate subterms.
 descend :: Monad m => (DTT.Preterm -> m DTT.Preterm) -> DTT.Preterm -> m DTT.Preterm

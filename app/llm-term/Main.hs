@@ -66,7 +66,7 @@ llmBuild concurrent plainSearch args = case args of
           (row, built) <- llmBuildOne concurrent plainSearch idx problem
           return (row, fmap ((,) object) built)
     writeFile (outDir </> "results.tsv") $ unlines $
-      List.intercalate "\t" ["idx", "name", "logic", "stage", "detail", "search", "searchTime", "trees", "buildTime", "typeCheck", "pairs", "forwardPairs", "depth9", "height", "proofDepth"]
+      List.intercalate "\t" ["idx", "name", "logic", "stage", "detail", "search", "searchTime", "trees", "buildTime", "typeCheck", "pairs", "forwardPairs", "depth9", "height", "proofDepth", "wellFormed"]
       : map fst outcomes
     BLC.writeFile (outDir </> "accepted.jsonl") $ BLC.unlines
       [ Aeson.encode (Aeson.Object (KeyMap.union (builtFields b) object)) | (_, Just (object, b)) <- outcomes ]
@@ -75,7 +75,7 @@ llmBuild concurrent plainSearch args = case args of
         labels = Map.fromListWith (+) [ (show l, 1 :: Int) | r <- rules, Just l <- [BR.dttruleToRuleLabel r] ]
     putStrLn ""
     putStrLn $ "Problems:        " ++ show (length outcomes)
-    forM_ ["not read", "not converted", "no tree", "tree"] $ \s ->
+    forM_ ["not read", "not converted", "ill-formed", "no tree", "tree"] $ \s ->
       putStrLn $ printf "  %-14s %d" (s ++ ":") (stageCount s)
     putStrLn $ "Accepted:        " ++ (outDir </> "accepted.jsonl")
     putStrLn $ "Pairs:           " ++ show (length rules)
@@ -93,6 +93,7 @@ data Built = Built
   , builtQuery      :: DTT.ProofSearchQuery
   , builtPairs      :: [(DTT.Judgment, QT.DTTrule)]  -- ^ of the first tree, goals only
   , builtForward    :: Int  -- ^ nodes of the first tree left out of builtPairs as forward
+  , builtWellFormed :: String  -- ^ LlmTerm.checkWellFormed
   , builtDepth9     :: String
   , builtHeight     :: Int
   , builtProofDepth :: Int
@@ -105,6 +106,7 @@ builtFields b = KeyMap.fromList
   , "trees" .= builtTrees b
   , "pairs" .= length (builtPairs b)
   , "forwardPairs" .= builtForward b
+  , "wellFormed" .= builtWellFormed b
   , "ruleLabels" .= Map.fromListWith (+) [ (show l, 1 :: Int) | (_, r) <- builtPairs b, Just l <- [BR.dttruleToRuleLabel r] ]
   , "query" .= builtQuery b
   , "judgmentRules" .= builtPairs b
@@ -126,7 +128,7 @@ llmBuildOne concurrent plainSearch idx problem = do
   case converted of
     Left err -> do
       putStrLn $ "not converted: " ++ err
-      return (row "not converted" err ["-", "-", "-", "-", "-", "-", "-", "-", "-", "-"], Nothing)
+      return (row "not converted" err ["-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-"], Nothing)
     Right el -> do
       let query = LlmTerm.elQuery el
           term = LlmTerm.elTerm el
@@ -148,9 +150,15 @@ llmBuildOne concurrent plainSearch idx problem = do
         evaluate (length ts) >> return ts
       end <- getCurrentTime
       typeChecked <- typeCheckProof query term
+      wellFormed <- LlmTerm.checkWellFormed buildSetting el
       let buildTime = printf "%.3f" (realToFrac (diffUTCTime end start) :: Double) :: String
           termText = TL.unpack (IText.toText term)
       case built of
+        -- Membership closes a hypothesis or goal that is no type, so a tree does not show
+        -- the problem is well-formed. A check that timed out is not a rejection.
+        _ | "ill:" `List.isInfixOf` wellFormed -> do
+          putStrLn $ "ill-formed: " ++ wellFormed
+          return (row "ill-formed" wellFormed [search, searchTime, "0", buildTime, typeChecked, "0", "0", "-", "-", "-", wellFormed], Nothing)
         Right (Just ts@(tree : _)) -> do
           -- Plain search stops at depth 9, so a tree beyond it is out of its reach.
           built9 <- try $ timeout (60 * 1000000) $ do
@@ -166,15 +174,15 @@ llmBuildOne concurrent plainSearch idx problem = do
           putStrLn $ printf "tree (%d), %d pairs (+%d forward), depth 9: %s; plain Wani %s" (length ts) (length pairs) (length forwardPairs) depth9 search
           let height = treeHeight tree
               steps = proofDepth tree
-          return ( row "tree" termText [search, searchTime, show (length ts), buildTime, typeChecked, show (length pairs), show (length forwardPairs), depth9, show height, show steps]
-                 , Just (Built (search <$ searched) searchSeconds (length ts) query pairs (length forwardPairs) depth9 height steps) )
+          return ( row "tree" termText [search, searchTime, show (length ts), buildTime, typeChecked, show (length pairs), show (length forwardPairs), depth9, show height, show steps, wellFormed]
+                 , Just (Built (search <$ searched) searchSeconds (length ts) query pairs (length forwardPairs) wellFormed depth9 height steps) )
         other -> do
           let detail = case other of
                 Left (e :: SomeException) -> "error: " ++ takeWhile (/= '\n') (show e)
                 Right Nothing -> "timeout"
                 _ -> "no tree"
           putStrLn $ printf "%s; plain Wani %s" detail search
-          return (row "no tree" (detail ++ ": " ++ termText) [search, searchTime, "0", buildTime, typeChecked, "0", "0", "-", "-", "-"], Nothing)
+          return (row "no tree" (detail ++ ": " ++ termText) [search, searchTime, "0", buildTime, typeChecked, "0", "0", "-", "-", "-", wellFormed], Nothing)
   where
     oneLine = map (\c -> if c `elem` ("\t\n\r" :: String) then ' ' else c)
 
