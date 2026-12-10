@@ -130,11 +130,14 @@ formationRules = [QT.TypeF, QT.PiF, QT.SigmaF, QT.DisjF, QT.BotF, QT.TopF, QT.En
 
 -- | 証明探索の評価結果
 data ProofSearchEvalResult = ProofSearchEvalResult
-  { pseJsemId          :: String            -- ^ JSeM ID
+  { pseIndex           :: Int               -- ^ テストケース番号
+  , pseJsemId          :: String            -- ^ JSeM ID
   , pseNormalTime      :: NominalDiffTime   -- ^ NormalProverの時間
   , pseNeuralTime      :: NominalDiffTime   -- ^ NeuralWaniProverの時間
   , pseNormalSuccess   :: Bool              -- ^ NormalProverで証明成功したか
   , pseNeuralSuccess   :: Bool              -- ^ NeuralWaniProverで証明成功したか
+  , pseNormalHeight    :: Maybe Int         -- ^ NormalProverが最初に返した証明木の高さ
+  , pseNeuralHeight    :: Maybe Int         -- ^ NeuralWaniProverが最初に返した証明木の高さ
   } deriving (Show)
 
 -- | Proverの設定
@@ -572,16 +575,40 @@ evaluateOneProblem config neuralWaniFunc outputBaseDir searchLogDir idx problem 
       writeProofTrees neuralDir baseName neuralTrees
       
       return $ Just ProofSearchEvalResult
-        { pseJsemId        = jspJsemId problem
+        { pseIndex         = idx
+        , pseJsemId        = jspJsemId problem
         , pseNormalTime    = normalTime
         , pseNeuralTime    = neuralTime
         , pseNormalSuccess = normalSuccess
         , pseNeuralSuccess = neuralSuccess
+        , pseNormalHeight  = firstHeight normalTrees
+        , pseNeuralHeight  = firstHeight neuralTrees
         }
+
+firstHeight :: [I.Tree r j] -> Maybe Int
+firstHeight [] = Nothing
+firstHeight (t:_) = Just (height t)
+  where height x = 1 + maximum (0 : map height (I.daughters x))
 
 -- ============================================
 -- レポート出力関連の関数
 -- ============================================
+
+-- | One row per problem, so that the runs can be compared problem by problem
+-- (e.g. a McNemar test) without parsing the text report.
+saveResultsTsv :: FilePath -> Int -> [ProofSearchEvalResult] -> IO ()
+saveResultsTsv outputDir timeLimit results = do
+  let file = outputDir </> "results.tsv"
+      header = ["idx", "id", "timeLimitMs", "normalSolved", "normalMs", "normalHeight"
+               , "neuralSolved", "neuralMs", "neuralHeight"]
+      ms t = printf "%.1f" (realToFrac t * 1000 :: Double) :: String
+      solved b = if b then "1" else "0"
+      height = maybe "-" show
+      row r = [ show (pseIndex r), pseJsemId r, show timeLimit
+              , solved (pseNormalSuccess r), ms (pseNormalTime r), height (pseNormalHeight r)
+              , solved (pseNeuralSuccess r), ms (pseNeuralTime r), height (pseNeuralHeight r) ]
+  writeFile file $ unlines $ map (List.intercalate "\t") (header : map row results)
+  putStrLn $ "Per-problem results saved to: " ++ file
 
 -- | 評価結果のサマリーを表示
 printEvalSummary :: [ProofSearchEvalResult] -> IO ()
@@ -1409,6 +1436,7 @@ main = do
 
     -- レポートをファイルに保存
     saveProofSearchReport evalOutputDir proverConfig successfulResults
+    saveResultsTsv evalOutputDir timeLimit successfulResults
 
     -- TeXレポートを出力（evaluate/Main.hs を参考に構成）
     let sessionId = "D" ++ show (cfgMaxDepth proverConfig) ++ "T" ++ show (cfgMaxTime proverConfig) ++ "_" ++ timeString
