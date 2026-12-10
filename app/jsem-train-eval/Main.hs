@@ -130,11 +130,14 @@ formationRules = [QT.TypeF, QT.PiF, QT.SigmaF, QT.DisjF, QT.BotF, QT.TopF, QT.En
 
 -- | 証明探索の評価結果
 data ProofSearchEvalResult = ProofSearchEvalResult
-  { pseJsemId          :: String            -- ^ JSeM ID
+  { pseIndex           :: Int               -- ^ テストケース番号
+  , pseJsemId          :: String            -- ^ JSeM ID
   , pseNormalTime      :: NominalDiffTime   -- ^ NormalProverの時間
   , pseNeuralTime      :: NominalDiffTime   -- ^ NeuralWaniProverの時間
   , pseNormalSuccess   :: Bool              -- ^ NormalProverで証明成功したか
   , pseNeuralSuccess   :: Bool              -- ^ NeuralWaniProverで証明成功したか
+  , pseNormalHeight    :: Maybe Int         -- ^ NormalProverが最初に返した証明木の高さ
+  , pseNeuralHeight    :: Maybe Int         -- ^ NeuralWaniProverが最初に返した証明木の高さ
   } deriving (Show)
 
 -- | Proverの設定
@@ -399,10 +402,10 @@ sanitize = map rep
           | otherwise = '_'
 
 -- | 評価結果をファイルに保存
-saveEvaluationReport :: FilePath -> EvaluationResult -> [BR.RuleLabel] -> IO ()
-saveEvaluationReport outputDir result labels = do
-  let classificationReportFile = outputDir </> "classification-report.txt"
-      confusionMatrixFile = outputDir </> "confusion-matrix.png"
+saveEvaluationReport :: FilePath -> String -> EvaluationResult -> [BR.RuleLabel] -> IO ()
+saveEvaluationReport outputDir suffix result labels = do
+  let classificationReportFile = outputDir </> ("classification-report" ++ suffix ++ ".txt")
+      confusionMatrixFile = outputDir </> ("confusion-matrix" ++ suffix ++ ".png")
   
   TL.writeFile classificationReportFile (erClassificationReport result)
   putStrLn $ "Classification report saved to: " ++ classificationReportFile
@@ -576,16 +579,40 @@ evaluateOneProblem config neuralWaniFunc outputBaseDir searchLogDir idx problem 
       writeProofTrees neuralDir baseName neuralTrees
       
       return $ Just ProofSearchEvalResult
-        { pseJsemId        = jspJsemId problem
+        { pseIndex         = idx
+        , pseJsemId        = jspJsemId problem
         , pseNormalTime    = normalTime
         , pseNeuralTime    = neuralTime
         , pseNormalSuccess = normalSuccess
         , pseNeuralSuccess = neuralSuccess
+        , pseNormalHeight  = firstHeight normalTrees
+        , pseNeuralHeight  = firstHeight neuralTrees
         }
+
+firstHeight :: [I.Tree r j] -> Maybe Int
+firstHeight [] = Nothing
+firstHeight (t:_) = Just (height t)
+  where height x = 1 + maximum (0 : map height (I.daughters x))
 
 -- ============================================
 -- レポート出力関連の関数
 -- ============================================
+
+-- | One row per problem, so that the runs can be compared problem by problem
+-- (e.g. a McNemar test) without parsing the text report.
+saveResultsTsv :: FilePath -> Int -> [ProofSearchEvalResult] -> IO ()
+saveResultsTsv outputDir timeLimit results = do
+  let file = outputDir </> "results.tsv"
+      header = ["idx", "id", "timeLimitMs", "normalSolved", "normalMs", "normalHeight"
+               , "neuralSolved", "neuralMs", "neuralHeight"]
+      ms t = printf "%.1f" (realToFrac t * 1000 :: Double) :: String
+      solved b = if b then "1" else "0"
+      height = maybe "-" show
+      row r = [ show (pseIndex r), pseJsemId r, show timeLimit
+              , solved (pseNormalSuccess r), ms (pseNormalTime r), height (pseNormalHeight r)
+              , solved (pseNeuralSuccess r), ms (pseNeuralTime r), height (pseNeuralHeight r) ]
+  writeFile file $ unlines $ map (List.intercalate "\t") (header : map row results)
+  putStrLn $ "Per-problem results saved to: " ++ file
 
 -- | 評価結果のサマリーを表示
 printEvalSummary :: [ProofSearchEvalResult] -> IO ()
@@ -928,6 +955,12 @@ takeBalanceOption ("--balance":b:rest) = let (m, r) = takeBalanceOption rest
 takeBalanceOption (x:rest) = let (m, r) = takeBalanceOption rest in (m, x:r)
 takeBalanceOption [] = (Nothing, [])
 
+takeEvalProblemsOption :: [String] -> (Maybe FilePath, [String])
+takeEvalProblemsOption ("--eval-problems":p:rest) = let (m, r) = takeEvalProblemsOption rest
+                                                    in (maybe (Just p) Just m, r)
+takeEvalProblemsOption (x:rest) = let (m, r) = takeEvalProblemsOption rest in (m, x:r)
+takeEvalProblemsOption [] = (Nothing, [])
+
 takeMaxTestCasesOption :: [String] -> (Maybe Int, [String])
 takeMaxTestCasesOption ("--maxtestcases":n:rest) = let (m, r) = takeMaxTestCasesOption rest
                                                    in (maybe (Just (readOption "--maxtestcases" n)) Just m, r)
@@ -947,7 +980,8 @@ main = do
       (llmTrainOpt, args5) = takeLlmTrainOption args4
       (subsampleOpt, args6) = takeSubsampleOption args5
       (balanceOpt, args7) = takeBalanceOption args6
-      (maxTestCasesOpt, args0) = takeMaxTestCasesOption args7
+      (evalProblemsOpt, args8) = takeEvalProblemsOption args7
+      (maxTestCasesOpt, args0) = takeMaxTestCasesOption args8
       cacheScope = maybe CachePerTimeLimit id cacheScopeOpt
       timeLimits = maybe [30000, 60000, 90000] id timeLimitsOpt
       maxTestCases = maybe 50 id maxTestCasesOpt
@@ -955,8 +989,8 @@ main = do
       -- Phase 5 costs a proof search per problem per time limit, which is not
       -- worth running while only the classifier is being measured.
       trainOnly = "--train-only" `elem` args0
-      -- Trained on --llm-train and not evaluating the search: JSeM is unused.
-      skipJSeM = llmTrainOpt /= Nothing && trainOnly
+      -- Trained on --llm-train and not searching JSeM: JSeM is unused.
+      skipJSeM = llmTrainOpt /= Nothing && (trainOnly || evalProblemsOpt /= Nothing)
       includeFormation = "--include-formation" `elem` args0
       -- --sequential / --concurrent choose how wani runs independently of
       -- logging, so timings can be taken sequentially without the cost of
@@ -1041,12 +1075,13 @@ main = do
           , "  topK          : Int    - Number of top rules to consider"
           , ""
           , "Options:"
-          , "  --reuse <dir> : Evaluate the model, word map and test cases in <dir> instead of training"
+          , "  --reuse <dir> : Evaluate the model, word map and test cases in <dir> instead of training\n                  (with --train-only: classify the test subset of --llm-train and stop)"
           , "  --llm-train <train.bin,valid.bin,test.bin> : Train on these three subsets instead of splitting jsemDataPath"
           , "  --subsample <rate>    : Keep this share of each rule's training pairs (for a learning curve)"
           , "  --balance <min>,<max> : Cut each rule's training pairs to <max> and repeat them up to <min>"
           , "  --include-formation   : Keep the formation rules as labels (they are dropped by default)"
           , "  --train-only          : Stop after training and classification; skip the proof search"
+          , "  --eval-problems <f>   : Run the proof search on the problems in <f> (e.g. the test.bin of --llm-train) instead of JSeM"
           , "  --maxtestcases <n>    : Problems to evaluate in the proof search (default: 50)"
           , "  --timelimits <ms,...> : Time limits to evaluate, comma separated (default: 30000,60000,90000)"
           , "  --cachescope <s>      : Lifetime of the NeuralWani prediction cache: problem or timelimit (default: timelimit)"
@@ -1065,7 +1100,7 @@ main = do
   putStrLn "=== Phase 1: Loading JSeMProblemData ==="
   allProblems <- if skipJSeM
     then do
-      putStrLn "Skipped: --llm-train with --train-only never uses JSeM"
+      putStrLn "Skipped: --llm-train with --train-only or --eval-problems never uses JSeM"
       return []
     else do
       putStrLn $ "Loading from: " ++ jsemDataPath
@@ -1083,6 +1118,15 @@ main = do
   -- 推論問題を持つ問題のみ抽出
   let problemsWithQuery = filter (not . null . jspInferenceQuery) allProblems
   putStrLn $ "Problems with inference query: " ++ show (length problemsWithQuery)
+
+  -- The proof search runs on these instead of JSeM, e.g. on the generated
+  -- test subset, where the classifier is judged on what it was trained for.
+  searchProblems <- case evalProblemsOpt of
+    Nothing -> return problemsWithQuery
+    Just path -> do
+      loaded <- filter (not . null . jspInferenceQuery) <$> loadJSeMProblemsFromFile path
+      putStrLn $ "Proof-search problems from " ++ path ++ ": " ++ show (length loaded)
+      return loaded
   
   -- ============================================
   -- Phase 2: データの前処理と分割
@@ -1097,9 +1141,10 @@ main = do
   -- JSeM問題単位で分割（分類モデル学習元 / 証明探索評価用）
   -- With an external training set the classifier never sees JSeM, so none of
   -- it has to be held out of the proof search evaluation.
-  (modelSourceProblems, proofSearchTestProblems) <- case llmTrainOpt of
+  (modelSourceProblems, heldOutProblems) <- case llmTrainOpt of
     Just _ -> return ([], problemsWithQuery)
     Nothing -> splitJSeMProblems problemsWithQuery
+  let proofSearchTestProblems = maybe heldOutProblems (const searchProblems) evalProblemsOpt
   putStrLn $ "Model-source problems (for classification train/valid/test): " ++ show (length modelSourceProblems)
   putStrLn $ "Proof-search test problems (for NeuralWani eval): " ++ show (length proofSearchTestProblems)
 
@@ -1293,11 +1338,27 @@ main = do
       putStrLn $ "Queries will be saved under:     " ++ (newFolderPath </> "queries")
 
       -- テストデータに対する予測評価（分類精度）
+      -- The validation report is what hyperparameters are chosen on; the test
+      -- report is written too but is not to be read while choosing.
+      validResult <- evaluateModel device trainedModel validData biDirectional
+      saveEvaluationReport newFolderPath "-valid" validResult allLabels
+      putStrLn $ "Validation Accuracy: " ++ show (erAccuracy validResult)
       evalResult <- evaluateModel device trainedModel testData biDirectional
-      saveEvaluationReport newFolderPath evalResult allLabels
+      saveEvaluationReport newFolderPath "" evalResult allLabels
       putStrLn $ "Classification Accuracy: " ++ show (erAccuracy evalResult)
       return modelFileName
   
+  -- A reused model was not scored in this run, so with --train-only the
+  -- classification on the test subset is all there is to do.
+  when (trainOnly && reuseDir /= Nothing) $ do
+    putStrLn ""
+    putStrLn "=== Classification of the reused model on the test subset ==="
+    emptyModel <- sample hyperParams
+    reusedModel <- loadParams emptyModel modelFileName
+    testResult <- evaluateModel device reusedModel testData biDirectional
+    saveEvaluationReport newFolderPath "-test" testResult allLabels
+    putStrLn $ "Test Accuracy: " ++ show (erAccuracy testResult)
+
   when trainOnly $ do
     putStrLn ""
     putStrLn "=== Phase 5: Skipped (--train-only) ==="
@@ -1320,9 +1381,11 @@ main = do
 
   -- Reuse the very test cases of the run being reused, otherwise the
   -- freshly shuffled split would not be comparable with it.
-  testCases <- case reuseDir of
-    Nothing -> return $ take maxTestCases proofSearchTestProblems
-    Just d -> do
+  -- --eval-problems names the problems to search, so they win over the saved ones.
+  testCases <- case (evalProblemsOpt, reuseDir) of
+    (Just _, _) -> return $ take maxTestCases proofSearchTestProblems
+    (Nothing, Nothing) -> return $ take maxTestCases proofSearchTestProblems
+    (Nothing, Just d) -> do
       let f = d </> "testCases.bin"
       e <- decode <$> B.readFile f
       case e of
@@ -1389,6 +1452,7 @@ main = do
 
     -- レポートをファイルに保存
     saveProofSearchReport evalOutputDir proverConfig successfulResults
+    saveResultsTsv evalOutputDir timeLimit successfulResults
 
     -- TeXレポートを出力（evaluate/Main.hs を参考に構成）
     let sessionId = "D" ++ show (cfgMaxDepth proverConfig) ++ "T" ++ show (cfgMaxTime proverConfig) ++ "_" ++ timeString
