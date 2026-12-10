@@ -395,10 +395,10 @@ sanitize = map rep
           | otherwise = '_'
 
 -- | 評価結果をファイルに保存
-saveEvaluationReport :: FilePath -> EvaluationResult -> [BR.RuleLabel] -> IO ()
-saveEvaluationReport outputDir result labels = do
-  let classificationReportFile = outputDir </> "classification-report.txt"
-      confusionMatrixFile = outputDir </> "confusion-matrix.png"
+saveEvaluationReport :: FilePath -> String -> EvaluationResult -> [BR.RuleLabel] -> IO ()
+saveEvaluationReport outputDir suffix result labels = do
+  let classificationReportFile = outputDir </> ("classification-report" ++ suffix ++ ".txt")
+      confusionMatrixFile = outputDir </> ("confusion-matrix" ++ suffix ++ ".png")
   
   TL.writeFile classificationReportFile (erClassificationReport result)
   putStrLn $ "Classification report saved to: " ++ classificationReportFile
@@ -1289,8 +1289,13 @@ main = do
       putStrLn $ "Queries will be saved under:     " ++ (newFolderPath </> "queries")
 
       -- テストデータに対する予測評価（分類精度）
+      -- The validation report is what hyperparameters are chosen on; the test
+      -- report is written too but is not to be read while choosing.
+      validResult <- evaluateModel device trainedModel validData biDirectional
+      saveEvaluationReport newFolderPath "-valid" validResult allLabels
+      putStrLn $ "Validation Accuracy: " ++ show (erAccuracy validResult)
       evalResult <- evaluateModel device trainedModel testData biDirectional
-      saveEvaluationReport newFolderPath evalResult allLabels
+      saveEvaluationReport newFolderPath "" evalResult allLabels
       putStrLn $ "Classification Accuracy: " ++ show (erAccuracy evalResult)
       return modelFileName
   
