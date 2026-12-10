@@ -998,8 +998,6 @@ main = do
       args = filter (`notElem` ["--searchlog", "--sequential", "--concurrent",
                                 "--train-only", "--include-formation"]) args0
 
-  when (evalProblemsOpt /= Nothing && llmTrainOpt == Nothing) $
-    error "--eval-problems needs --llm-train: without it the JSeM split decides the search problems"
   when ("--sequential" `elem` args0 && "--concurrent" `elem` args0) $
     error "--sequential and --concurrent cannot be given together"
   -- A search log forces sequential execution, so --concurrent would be ignored.
@@ -1079,7 +1077,7 @@ main = do
           , "  --balance <min>,<max> : Cut each rule's training pairs to <max> and repeat them up to <min>"
           , "  --include-formation   : Keep the formation rules as labels (they are dropped by default)"
           , "  --train-only          : Stop after training and classification; skip the proof search"
-          , "  --eval-problems <f>   : Run the proof search on the problems in <f> (e.g. the test.bin of --llm-train) instead of JSeM; needs --llm-train"
+          , "  --eval-problems <f>   : Run the proof search on the problems in <f> (e.g. the test.bin of --llm-train) instead of JSeM"
           , "  --maxtestcases <n>    : Problems to evaluate in the proof search (default: 50)"
           , "  --timelimits <ms,...> : Time limits to evaluate, comma separated (default: 30000,60000,90000)"
           , "  --cachescope <s>      : Lifetime of the NeuralWani prediction cache: problem or timelimit (default: timelimit)"
@@ -1139,9 +1137,10 @@ main = do
   -- JSeM問題単位で分割（分類モデル学習元 / 証明探索評価用）
   -- With an external training set the classifier never sees JSeM, so none of
   -- it has to be held out of the proof search evaluation.
-  (modelSourceProblems, proofSearchTestProblems) <- case llmTrainOpt of
-    Just _ -> return ([], searchProblems)
+  (modelSourceProblems, heldOutProblems) <- case llmTrainOpt of
+    Just _ -> return ([], problemsWithQuery)
     Nothing -> splitJSeMProblems problemsWithQuery
+  let proofSearchTestProblems = maybe heldOutProblems (const searchProblems) evalProblemsOpt
   putStrLn $ "Model-source problems (for classification train/valid/test): " ++ show (length modelSourceProblems)
   putStrLn $ "Proof-search test problems (for NeuralWani eval): " ++ show (length proofSearchTestProblems)
 
@@ -1378,9 +1377,11 @@ main = do
 
   -- Reuse the very test cases of the run being reused, otherwise the
   -- freshly shuffled split would not be comparable with it.
-  testCases <- case reuseDir of
-    Nothing -> return $ take maxTestCases proofSearchTestProblems
-    Just d -> do
+  -- --eval-problems names the problems to search, so they win over the saved ones.
+  testCases <- case (evalProblemsOpt, reuseDir) of
+    (Just _, _) -> return $ take maxTestCases proofSearchTestProblems
+    (Nothing, Nothing) -> return $ take maxTestCases proofSearchTestProblems
+    (Nothing, Just d) -> do
       let f = d </> "testCases.bin"
       e <- decode <$> B.readFile f
       case e of
