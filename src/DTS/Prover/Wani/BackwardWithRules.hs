@@ -377,14 +377,18 @@ deduce' goal depth setting =
                     -- We sequence both groups and pass the combined results to
                     -- ruleResultToSubGoalsets; formation results (even if empty) are
                     -- thus considered but were not part of the prioritization input.
-                    -- prioritizedRules is computed lazily inside the list concatenation
-                    -- to avoid calling getPrioritizedRules unless actually needed.
-                    ruleCallList = (map (\r -> BR.rule r goal setting) formationRules) ++ 
-                      (let prioritizedRules = case WB.getPrioritizedRules setting of
-                             M.Just getPrioritizedRules -> getPrioritizedRules goal nonFormationRules
-                             M.Nothing -> nonFormationRules
-                       in map (\ruleLabel -> BR.rule ruleLabel goal setting) prioritizedRules)
-                    subgoalsetsIO = sortSubGoalSets $ (ruleResultToSubGoalsets depth (depth < WB.debug setting) mLog gid) $ sequence ruleCallList
+                    -- The order matters only when two or more rules apply, so the
+                    -- prioritizer, a model call, is asked only then.
+                    ruleResultsIO =
+                      mapM (\r -> BR.rule r goal setting) formationRules >>= \formationResults ->
+                      mapM (\r -> (,) r <$> BR.rule r goal setting) nonFormationRules >>= \labelledResults ->
+                        let (applicable, inapplicable) = L.partition (not . null . fst . snd) labelledResults
+                            orderedApplicable = case WB.getPrioritizedRules setting of
+                              M.Just getPrioritizedRules | length applicable >= 2 ->
+                                M.mapMaybe (`L.lookup` applicable) (getPrioritizedRules goal (map fst applicable))
+                              _ -> map snd applicable
+                        in return (formationResults ++ orderedApplicable ++ map snd inapplicable)
+                    subgoalsetsIO = sortSubGoalSets $ (ruleResultToSubGoalsets depth (depth < WB.debug setting) mLog gid) ruleResultsIO
                     resultIO = 
                         let resultDef = -- update `deduceNgLst` and `failedlst` to be used in deeper search
                                 WB.resultDef{WB.rStatus = WB.mergeStatus (WB.sStatus setting) (WB.statusDef{WB.usedMaxDepth = depth,WB.deduceNgLst = ((sig,var),arrowType) : (WB.deduceNgLst $WB.sStatus setting),WB.failedlst = maybe (WB.failedlst $WB.sStatus setting) (\arrowTerm -> (((sig,var),arrowTerm,arrowType) : (WB.failedlst $WB.sStatus setting))) justTerm})} -- Currently, `arrowType` proof search is performed under environment `con`, and to prevent infinite loops, it is set to round up when `arrowType` proof search is needed under environment `con`(★).
