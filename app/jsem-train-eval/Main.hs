@@ -924,6 +924,12 @@ takeBalanceOption ("--balance":b:rest) = let (m, r) = takeBalanceOption rest
 takeBalanceOption (x:rest) = let (m, r) = takeBalanceOption rest in (m, x:r)
 takeBalanceOption [] = (Nothing, [])
 
+takeEvalProblemsOption :: [String] -> (Maybe FilePath, [String])
+takeEvalProblemsOption ("--eval-problems":p:rest) = let (m, r) = takeEvalProblemsOption rest
+                                                    in (maybe (Just p) Just m, r)
+takeEvalProblemsOption (x:rest) = let (m, r) = takeEvalProblemsOption rest in (m, x:r)
+takeEvalProblemsOption [] = (Nothing, [])
+
 takeMaxTestCasesOption :: [String] -> (Maybe Int, [String])
 takeMaxTestCasesOption ("--maxtestcases":n:rest) = let (m, r) = takeMaxTestCasesOption rest
                                                    in (maybe (Just (readOption "--maxtestcases" n)) Just m, r)
@@ -943,7 +949,8 @@ main = do
       (llmTrainOpt, args5) = takeLlmTrainOption args4
       (subsampleOpt, args6) = takeSubsampleOption args5
       (balanceOpt, args7) = takeBalanceOption args6
-      (maxTestCasesOpt, args0) = takeMaxTestCasesOption args7
+      (evalProblemsOpt, args8) = takeEvalProblemsOption args7
+      (maxTestCasesOpt, args0) = takeMaxTestCasesOption args8
       cacheScope = maybe CachePerTimeLimit id cacheScopeOpt
       timeLimits = maybe [30000, 60000, 90000] id timeLimitsOpt
       maxTestCases = maybe 50 id maxTestCasesOpt
@@ -951,8 +958,8 @@ main = do
       -- Phase 5 costs a proof search per problem per time limit, which is not
       -- worth running while only the classifier is being measured.
       trainOnly = "--train-only" `elem` args0
-      -- Trained on --llm-train and not evaluating the search: JSeM is unused.
-      skipJSeM = llmTrainOpt /= Nothing && trainOnly
+      -- Trained on --llm-train and not searching JSeM: JSeM is unused.
+      skipJSeM = llmTrainOpt /= Nothing && (trainOnly || evalProblemsOpt /= Nothing)
       includeFormation = "--include-formation" `elem` args0
       -- --sequential / --concurrent choose how wani runs independently of
       -- logging, so timings can be taken sequentially without the cost of
@@ -964,6 +971,8 @@ main = do
       args = filter (`notElem` ["--searchlog", "--sequential", "--concurrent",
                                 "--train-only", "--include-formation"]) args0
 
+  when (evalProblemsOpt /= Nothing && llmTrainOpt == Nothing) $
+    error "--eval-problems needs --llm-train: without it the JSeM split decides the search problems"
   when ("--sequential" `elem` args0 && "--concurrent" `elem` args0) $
     error "--sequential and --concurrent cannot be given together"
   -- A search log forces sequential execution, so --concurrent would be ignored.
@@ -1043,6 +1052,7 @@ main = do
           , "  --balance <min>,<max> : Cut each rule's training pairs to <max> and repeat them up to <min>"
           , "  --include-formation   : Keep the formation rules as labels (they are dropped by default)"
           , "  --train-only          : Stop after training and classification; skip the proof search"
+          , "  --eval-problems <f>   : Run the proof search on the problems in <f> (e.g. the test.bin of --llm-train) instead of JSeM; needs --llm-train"
           , "  --maxtestcases <n>    : Problems to evaluate in the proof search (default: 50)"
           , "  --timelimits <ms,...> : Time limits to evaluate, comma separated (default: 30000,60000,90000)"
           , "  --cachescope <s>      : Lifetime of the NeuralWani prediction cache: problem or timelimit (default: timelimit)"
@@ -1061,7 +1071,7 @@ main = do
   putStrLn "=== Phase 1: Loading JSeMProblemData ==="
   allProblems <- if skipJSeM
     then do
-      putStrLn "Skipped: --llm-train with --train-only never uses JSeM"
+      putStrLn "Skipped: --llm-train with --train-only or --eval-problems never uses JSeM"
       return []
     else do
       putStrLn $ "Loading from: " ++ jsemDataPath
@@ -1079,6 +1089,15 @@ main = do
   -- 推論問題を持つ問題のみ抽出
   let problemsWithQuery = filter (not . null . jspInferenceQuery) allProblems
   putStrLn $ "Problems with inference query: " ++ show (length problemsWithQuery)
+
+  -- The proof search runs on these instead of JSeM, e.g. on the generated
+  -- test subset, where the classifier is judged on what it was trained for.
+  searchProblems <- case evalProblemsOpt of
+    Nothing -> return problemsWithQuery
+    Just path -> do
+      loaded <- filter (not . null . jspInferenceQuery) <$> loadJSeMProblemsFromFile path
+      putStrLn $ "Proof-search problems from " ++ path ++ ": " ++ show (length loaded)
+      return loaded
   
   -- ============================================
   -- Phase 2: データの前処理と分割
@@ -1094,7 +1113,7 @@ main = do
   -- With an external training set the classifier never sees JSeM, so none of
   -- it has to be held out of the proof search evaluation.
   (modelSourceProblems, proofSearchTestProblems) <- case llmTrainOpt of
-    Just _ -> return ([], problemsWithQuery)
+    Just _ -> return ([], searchProblems)
     Nothing -> splitJSeMProblems problemsWithQuery
   putStrLn $ "Model-source problems (for classification train/valid/test): " ++ show (length modelSourceProblems)
   putStrLn $ "Proof-search test problems (for NeuralWani eval): " ++ show (length proofSearchTestProblems)
