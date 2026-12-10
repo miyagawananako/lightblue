@@ -1073,7 +1073,7 @@ main = do
           , "  topK          : Int    - Number of top rules to consider"
           , ""
           , "Options:"
-          , "  --reuse <dir> : Evaluate the model, word map and test cases in <dir> instead of training"
+          , "  --reuse <dir> : Evaluate the model, word map and test cases in <dir> instead of training\n                  (with --train-only: classify the test subset of --llm-train and stop)"
           , "  --llm-train <train.bin,valid.bin,test.bin> : Train on these three subsets instead of splitting jsemDataPath"
           , "  --subsample <rate>    : Keep this share of each rule's training pairs (for a learning curve)"
           , "  --balance <min>,<max> : Cut each rule's training pairs to <max> and repeat them up to <min>"
@@ -1345,6 +1345,17 @@ main = do
       putStrLn $ "Classification Accuracy: " ++ show (erAccuracy evalResult)
       return modelFileName
   
+  -- A reused model was not scored in this run, so with --train-only the
+  -- classification on the test subset is all there is to do.
+  when (trainOnly && reuseDir /= Nothing) $ do
+    putStrLn ""
+    putStrLn "=== Classification of the reused model on the test subset ==="
+    emptyModel <- sample hyperParams
+    reusedModel <- loadParams emptyModel modelFileName
+    testResult <- evaluateModel device reusedModel testData biDirectional
+    saveEvaluationReport newFolderPath "-test" testResult allLabels
+    putStrLn $ "Test Accuracy: " ++ show (erAccuracy testResult)
+
   when trainOnly $ do
     putStrLn ""
     putStrLn "=== Phase 5: Skipped (--train-only) ==="
