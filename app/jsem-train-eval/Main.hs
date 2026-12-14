@@ -155,6 +155,7 @@ data EvaluationResult = EvaluationResult
   , erCorrectFlags     :: [Bool]                          -- ^ 各予測が正しかったかどうか
   , erAccuracy         :: Double                          -- ^ 精度
   , erClassificationReport :: TL.Text                     -- ^ 分類レポート
+  , erGoldRanks        :: [(BR.RuleLabel, Int)]           -- ^ (gold, 1-based rank of gold among all labels)
   } deriving (Show)
 
 -- ============================================
@@ -374,11 +375,18 @@ evaluateModel device model testData biDirectional = do
   results <- fmap concat $ forM (evaluationBatches testData) $ \batch -> do
     let output' = forwardBatch device model biDirectional (map fst batch)
         predicted = map toEnum (asValue (argmax (Dim 1) RemoveDim output') :: [Int]) :: [BR.RuleLabel]
+        scores = asValue output' :: [[Float]]
+        goldRank gt row = 1 + length (filter (> row !! fromEnum gt) row)
+        batchResults = [ (p, gt, p == gt, goldRank gt row) | (p, (_, gt), row) <- zip3 predicted batch scores ]
+    -- Forced here: otherwise every batch's output tensor stays alive until
+    -- the reports are written.
+    evaluate $ rnf [ (correct, rank) | (_, _, correct, rank) <- batchResults ]
     performMinorGC
-    return [ (p, gt, p == gt) | (p, (_, gt)) <- zip predicted batch ]
+    return batchResults
   
-  let predictions = map (\(p, gt, _) -> (p, gt)) results
-      correctFlags = map (\(_, _, correct) -> correct) results
+  let predictions = map (\(p, gt, _, _) -> (p, gt)) results
+      correctFlags = map (\(_, _, correct, _) -> correct) results
+      goldRanks = map (\(_, gt, _, r) -> (gt, r)) results
       numCorrect = length $ filter id correctFlags
       accuracy = fromIntegral numCorrect / fromIntegral (length correctFlags)
       classReport = TL.fromStrict $ showClassificationReport (length allLabels) predictions
@@ -388,7 +396,26 @@ evaluateModel device model testData biDirectional = do
     , erCorrectFlags = correctFlags
     , erAccuracy = accuracy
     , erClassificationReport = classReport
+    , erGoldRanks = goldRanks
     }
+
+-- | The share of samples whose gold rule is within the top N, overall and
+-- averaged over gold rules. Samples carry no applicable-rule set, so ranks
+-- are among all labels: a search, which ranks only applicable rules, does
+-- at least as well.
+showTopNReport :: [(BR.RuleLabel, Int)] -> String
+showTopNReport goldRanks = unlines $
+  [ "N       micro    macro" ]
+  ++ [ printf "%-4d %8.4f %8.4f" n (hitRate n goldRanks) (macroHitRate n) | n <- ns ]
+  ++ [ "", "gold              support" ++ concatMap (printf "    top%d") ns ]
+  ++ [ printf "%-16s %8d" (show label) (length ranks) ++ concatMap (\n -> printf " %7.4f" (hitRate n ranks)) ns
+     | (label, ranks) <- Map.toList byGold ]
+  where
+    ns = [1 .. 5] :: [Int]
+    byGold = Map.fromListWith (++) [ (label, [(label, r)]) | (label, r) <- goldRanks ]
+    hitRate :: Int -> [(BR.RuleLabel, Int)] -> Double
+    hitRate n ranks = fromIntegral (length (filter ((<= n) . snd) ranks)) / fromIntegral (length ranks)
+    macroHitRate n = sum (map (hitRate n) (Map.elems byGold)) / fromIntegral (Map.size byGold)
 
 -- ============================================
 -- 補助関数
@@ -412,6 +439,12 @@ saveEvaluationReport outputDir suffix result labels = do
   
   drawConfusionMatrix confusionMatrixFile (length labels) (erPredictions result)
   putStrLn $ "Confusion matrix saved to: " ++ confusionMatrixFile
+  
+  let topNReportFile = outputDir </> ("topn-report" ++ suffix ++ ".txt")
+      topNReport = showTopNReport (erGoldRanks result)
+  writeFile topNReportFile topNReport
+  putStr topNReport
+  putStrLn $ "Top-N report saved to: " ++ topNReportFile
   
   putStrLn $ "Accuracy: " ++ show (erAccuracy result)
 
