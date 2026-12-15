@@ -49,8 +49,10 @@ import qualified ListT
 import qualified Interface.Tree as I
 import qualified Interface.Text as IText
 import Data.Maybe (mapMaybe, catMaybes)
-import Data.IORef (newIORef, readIORef, modifyIORef')
+import Data.IORef (IORef, newIORef, readIORef, modifyIORef', atomicModifyIORef')
 import System.IO.Unsafe (unsafePerformIO)
+import GHC.Clock (getMonotonicTime)
+import qualified GHC.Stats as Stats
 
 import qualified DTS.QueryTypes as QT
 import qualified DTS.DTTdeBruijn as DTT
@@ -138,7 +140,36 @@ data ProofSearchEvalResult = ProofSearchEvalResult
   , pseNeuralSuccess   :: Bool              -- ^ NeuralWaniProverで証明成功したか
   , pseNormalHeight    :: Maybe Int         -- ^ NormalProverが最初に返した証明木の高さ
   , pseNeuralHeight    :: Maybe Int         -- ^ NeuralWaniProverが最初に返した証明木の高さ
+  , pseNeuralCalls     :: CallCounts
+  , pseNormalGc        :: Maybe Double      -- ^ seconds; Nothing unless run with +RTS -T
+  , pseNeuralGc        :: Maybe Double
   } deriving (Show)
+
+-- | What the prioritizer did during one search. Lookup time covers turning the
+-- goal into a judgment and finding it in the cache; forward time covers the
+-- model on a cache miss.
+data CallCounts = CallCounts
+  { ccCalls      :: !Int
+  , ccMisses     :: !Int
+  , ccLookupSec  :: !Double
+  , ccForwardSec :: !Double
+  } deriving (Show)
+
+noCalls :: CallCounts
+noCalls = CallCounts 0 0 0 0
+
+subtractCalls :: CallCounts -> CallCounts -> CallCounts
+subtractCalls (CallCounts c m l f) (CallCounts c' m' l' f') = CallCounts (c - c') (m - m') (l - l') (f - f')
+
+-- | Passthrough pays for the judgment and the cache like Neural but keeps
+-- wani's own order, so its search tree is Normal's and the time it adds is
+-- the bare cost of asking.
+data Prioritizer = NeuralPrioritizer | PassthroughPrioritizer
+  deriving (Eq)
+
+showPrioritizer :: Prioritizer -> String
+showPrioritizer NeuralPrioritizer      = "neural"
+showPrioritizer PassthroughPrioritizer = "passthrough"
 
 -- | Proverの設定
 data ProverConfig = ProverConfig
@@ -431,11 +462,12 @@ withFileSearchLog dir name act = do
 
 -- | prove' を使って証明探索を実行し、最初の証明木を取得する
 runProveWithTree :: Maybe SL.SearchLog -> QT.ProofSearchSetting -> DTT.ProofSearchQuery
-                 -> IO ([I.Tree QT.DTTrule DTT.Judgment], NominalDiffTime)
+                 -> IO ([I.Tree QT.DTTrule DTT.Judgment], NominalDiffTime, Maybe Double)
 runProveWithTree mLog setting query = do
   -- 計測に入る前に、クエリを完全評価してGCを実行（ウォームアップ/環境ノイズ除去）
   evaluate $ rnf query
   performMajorGC
+  gcStart <- gcSeconds
   startTime <- getCurrentTime
 
   let prover = Prove.prove'WithLog mLog setting
@@ -446,9 +478,19 @@ runProveWithTree mLog setting query = do
         Just tree -> [tree]
   
   endTime <- getCurrentTime
+  gcEnd <- gcSeconds
   let elapsedTime = diffUTCTime endTime startTime
   
-  return (trees, elapsedTime)
+  return (trees, elapsedTime, (-) <$> gcEnd <*> gcStart)
+
+-- | GC wall time so far. The cache can be shared across problems and keep
+-- growing, which may show up as GC rather than as lookup time.
+gcSeconds :: IO (Maybe Double)
+gcSeconds = do
+  enabled <- Stats.getRTSStatsEnabled
+  if not enabled
+    then return Nothing
+    else Just . (/ 1e9) . fromIntegral . Stats.gc_elapsed_ns <$> Stats.getRTSStats
 
 -- ============================================
 -- 証明木出力関連の関数（evaluate/Main.hs に準拠）
@@ -485,23 +527,39 @@ writeProofTrees baseDir baseName trees = do
 -- The cache must be created in IO: made with `unsafePerformIO $ newIORef`,
 -- GHC is free to share one cache between all the calls.
 buildNeuralWani :: Device -> Params -> Bool -> Maybe Int -> DelimiterToken 
+                -> Prioritizer -> IORef CallCounts
                 -> IO (WB.Goal -> [BR.RuleLabel] -> [BR.RuleLabel])
-buildNeuralWani device model biDirectional topK delimiterToken = do
+buildNeuralWani device model biDirectional topK delimiterToken prioritizer countsRef = do
   cacheRef <- newIORef (Map.empty :: Map.Map DdB.Judgment [BR.RuleLabel])
   return $ \goal availableRuleLabels ->
     let maybeJudgment = WB.goal2NeuralWaniJudgement goal
     in case maybeJudgment of
       Just judgment ->
         let predictedRuleLabels = unsafePerformIO $ do
+              -- Forced here so that each clock reads the work it is named after
+              -- rather than whatever the search happens to force later.
+              t0 <- getMonotonicTime
+              evaluate $ rnf (DdB.signtr judgment, DdB.contxt judgment, DdB.trm judgment, DdB.typ judgment)
               cache <- readIORef cacheRef
-              case Map.lookup judgment cache of
-                Just cachedResult -> 
-                  return cachedResult
+              found <- evaluate (Map.lookup judgment cache)
+              t1 <- getMonotonicTime
+              (result, forwardSec) <- case found of
+                Just cachedResult -> return (cachedResult, 0)
                 Nothing -> do
-                  let result = predictRule device model judgment biDirectional topK delimiterToken
+                  let result = case prioritizer of
+                        NeuralPrioritizer -> predictRule device model judgment biDirectional topK delimiterToken
+                        PassthroughPrioritizer -> availableRuleLabels
+                  evaluate (foldr seq () result)
+                  t2 <- getMonotonicTime
                   modifyIORef' cacheRef (Map.insert judgment result)
-                  return result
-            
+                  return (result, t2 - t1)
+              let miss = maybe 1 (const 0) found
+              atomicModifyIORef' countsRef $ \(CallCounts c m l f) ->
+                (CallCounts (c + 1) (m + miss) (l + t1 - t0) (f + forwardSec), ())
+              return $ case prioritizer of
+                NeuralPrioritizer -> result
+                PassthroughPrioritizer -> availableRuleLabels
+
             filteredRuleLabels = filter (`elem` availableRuleLabels) predictedRuleLabels
         in filteredRuleLabels
       Nothing -> availableRuleLabels
@@ -510,12 +568,13 @@ buildNeuralWani device model biDirectional topK delimiterToken = do
 -- 実行順序を交互にすることで、ウォームアップ効果やキャッシュの影響を公平にする
 evaluateOneProblem :: ProverConfig 
                    -> (WB.Goal -> [BR.RuleLabel] -> [BR.RuleLabel])  -- ^ NeuralWani関数
+                   -> IORef CallCounts                                -- ^ shared by every NeuralWani function
                    -> FilePath                                        -- ^ 出力ベースディレクトリ
                    -> Maybe FilePath                                  -- ^ 探索ログの保存先（Nothing なら記録しない）
                    -> Int                                             -- ^ テストケース番号
                    -> JSeMProblemData
                    -> IO (Maybe ProofSearchEvalResult)
-evaluateOneProblem config neuralWaniFunc outputBaseDir searchLogDir idx problem =
+evaluateOneProblem config neuralWaniFunc countsRef outputBaseDir searchLogDir idx problem =
   case jspInferenceQuery problem of
     Nothing -> return Nothing
     Just query -> do
@@ -549,18 +608,24 @@ evaluateOneProblem config neuralWaniFunc outputBaseDir searchLogDir idx problem 
             Nothing -> act Nothing
             Just dir -> withFileSearchLog dir (baseName ++ "_" ++ tag) (act . Just)
 
-      (normalTrees, normalTime, neuralTrees, neuralTime) <-
+      let runNeural = do
+            before <- readIORef countsRef
+            (trees, time, gc) <- withLog "neural" (\ml -> runProveWithTree ml neuralSetting query)
+            after <- readIORef countsRef
+            return (trees, time, gc, subtractCalls after before)
+
+      (normalTrees, normalTime, normalGc, neuralTrees, neuralTime, neuralGc, neuralCalls) <-
         if even idx
         then do
           -- 偶数: Normal → Neural
-          (nTrees, nTime) <- withLog "normal" (\ml -> runProveWithTree ml normalSetting query)
-          (nnTrees, nnTime) <- withLog "neural" (\ml -> runProveWithTree ml neuralSetting query)
-          return (nTrees, nTime, nnTrees, nnTime)
+          (nTrees, nTime, nGc) <- withLog "normal" (\ml -> runProveWithTree ml normalSetting query)
+          (nnTrees, nnTime, nnGc, nnCalls) <- runNeural
+          return (nTrees, nTime, nGc, nnTrees, nnTime, nnGc, nnCalls)
         else do
           -- 奇数: Neural → Normal
-          (nnTrees, nnTime) <- withLog "neural" (\ml -> runProveWithTree ml neuralSetting query)
-          (nTrees, nTime) <- withLog "normal" (\ml -> runProveWithTree ml normalSetting query)
-          return (nTrees, nTime, nnTrees, nnTime)
+          (nnTrees, nnTime, nnGc, nnCalls) <- runNeural
+          (nTrees, nTime, nGc) <- withLog "normal" (\ml -> runProveWithTree ml normalSetting query)
+          return (nTrees, nTime, nGc, nnTrees, nnTime, nnGc, nnCalls)
       
       let normalSuccess = not (null normalTrees)
           neuralSuccess = not (null neuralTrees)
@@ -587,6 +652,9 @@ evaluateOneProblem config neuralWaniFunc outputBaseDir searchLogDir idx problem 
         , pseNeuralSuccess = neuralSuccess
         , pseNormalHeight  = firstHeight normalTrees
         , pseNeuralHeight  = firstHeight neuralTrees
+        , pseNeuralCalls   = neuralCalls
+        , pseNormalGc      = normalGc
+        , pseNeuralGc      = neuralGc
         }
 
 firstHeight :: [I.Tree r j] -> Maybe Int
@@ -604,13 +672,19 @@ saveResultsTsv :: FilePath -> Int -> [ProofSearchEvalResult] -> IO ()
 saveResultsTsv outputDir timeLimit results = do
   let file = outputDir </> "results.tsv"
       header = ["idx", "id", "timeLimitMs", "normalSolved", "normalMs", "normalHeight"
-               , "neuralSolved", "neuralMs", "neuralHeight"]
+               , "neuralSolved", "neuralMs", "neuralHeight"
+               , "neuralCalls", "neuralMisses", "lookupMs", "forwardMs", "normalGcMs", "neuralGcMs"]
       ms t = printf "%.1f" (realToFrac t * 1000 :: Double) :: String
       solved b = if b then "1" else "0"
       height = maybe "-" show
       row r = [ show (pseIndex r), pseJsemId r, show timeLimit
               , solved (pseNormalSuccess r), ms (pseNormalTime r), height (pseNormalHeight r)
-              , solved (pseNeuralSuccess r), ms (pseNeuralTime r), height (pseNeuralHeight r) ]
+              , solved (pseNeuralSuccess r), ms (pseNeuralTime r), height (pseNeuralHeight r)
+              , show (ccCalls calls), show (ccMisses calls)
+              , secMs (ccLookupSec calls), secMs (ccForwardSec calls)
+              , maybe "-" secMs (pseNormalGc r), maybe "-" secMs (pseNeuralGc r) ]
+        where calls = pseNeuralCalls r
+      secMs s = printf "%.3f" (s * 1000) :: String
   writeFile file $ unlines $ map (List.intercalate "\t") (header : map row results)
   putStrLn $ "Per-problem results saved to: " ++ file
 
@@ -918,6 +992,15 @@ takeCacheScopeOption ("--cachescope":c:rest) = let (m, r) = takeCacheScopeOption
 takeCacheScopeOption (x:rest) = let (m, r) = takeCacheScopeOption rest in (m, x:r)
 takeCacheScopeOption [] = (Nothing, [])
 
+takePrioritizerOption :: [String] -> (Maybe Prioritizer, [String])
+takePrioritizerOption ("--prioritizer":p:rest) = let (m, r) = takePrioritizerOption rest
+                                                in (maybe (Just (parse p)) Just m, r)
+  where parse "neural"      = NeuralPrioritizer
+        parse "passthrough" = PassthroughPrioritizer
+        parse x = error $ "--prioritizer must be neural or passthrough: " ++ x
+takePrioritizerOption (x:rest) = let (m, r) = takePrioritizerOption rest in (m, x:r)
+takePrioritizerOption [] = (Nothing, [])
+
 takeProblemsOption :: [String] -> (Maybe [String], [String])
 takeProblemsOption ("--problems":ps:rest) = let (m, r) = takeProblemsOption rest
                                            in (maybe (Just (List.splitOn "," ps)) Just m, r)
@@ -981,7 +1064,9 @@ main = do
       (subsampleOpt, args6) = takeSubsampleOption args5
       (balanceOpt, args7) = takeBalanceOption args6
       (evalProblemsOpt, args8) = takeEvalProblemsOption args7
-      (maxTestCasesOpt, args0) = takeMaxTestCasesOption args8
+      (maxTestCasesOpt, args9) = takeMaxTestCasesOption args8
+      (prioritizerOpt, args0) = takePrioritizerOption args9
+      prioritizer = maybe NeuralPrioritizer id prioritizerOpt
       cacheScope = maybe CachePerTimeLimit id cacheScopeOpt
       timeLimits = maybe [30000, 60000, 90000] id timeLimitsOpt
       maxTestCases = maybe 50 id maxTestCasesOpt
@@ -1085,6 +1170,7 @@ main = do
           , "  --maxtestcases <n>    : Problems to evaluate in the proof search (default: 50)"
           , "  --timelimits <ms,...> : Time limits to evaluate, comma separated (default: 30000,60000,90000)"
           , "  --cachescope <s>      : Lifetime of the NeuralWani prediction cache: problem or timelimit (default: timelimit)"
+          , "  --prioritizer <p>     : neural, or passthrough to keep wani's order while paying for the cache (default: neural)"
           , "  --problems <id,...>   : Evaluate only these JSeM ids, keeping their test case numbers (default: all)"
           , "  --searchlog   : Write each search's events to eval_T*/searchLogs/*.jsonl (forces sequential search)"
           , "  --sequential  : Run wani sequentially (use this for timings comparable with --searchlog runs)"
@@ -1233,9 +1319,10 @@ main = do
       allProofName = if WB.allProof WB.statusDef then "" else "_allproof-false"
       -- Logging slows the search down, so these timings must not be read as measurements.
       searchLogName = if saveSearchLogs then "_searchlog" else ""
+      prioritizerName = if prioritizer == NeuralPrioritizer then "" else "_" ++ showPrioritizer prioritizer
       topKDirName = (case topK of
         Nothing -> "topk_nothing"
-        Just k -> "topk_" ++ show k) ++ "_cache-" ++ showCacheScope cacheScope ++ allProofName ++ searchLogName
+        Just k -> "topk_" ++ show k) ++ "_cache-" ++ showCacheScope cacheScope ++ allProofName ++ searchLogName ++ prioritizerName
       newFolderPath = baseFolderPath </> topKDirName
 
   createDirectoryIfMissing True newFolderPath
@@ -1271,6 +1358,7 @@ main = do
         , "  " ++ jstr "topK"          ++ ": " ++ jmaybe topK ++ ","
         , "  " ++ jstr "timeLimits"    ++ ": " ++ show timeLimits ++ ","
         , "  " ++ jstr "cacheScope"    ++ ": " ++ jstr (showCacheScope cacheScope) ++ ","
+        , "  " ++ jstr "prioritizer"   ++ ": " ++ jstr (showPrioritizer prioritizer) ++ ","
         , "  " ++ jstr "problems"      ++ ": " ++ maybe "null" (\ps -> "[" ++ List.intercalate "," (map jstr ps) ++ "]") problemsOpt ++ ","
         , "  " ++ jstr "searchLog"     ++ ": " ++ (if saveSearchLogs then "true" else "false") ++ ","
         , "  " ++ jstr "concurrent"    ++ ": " ++ maybe "null" (\c -> if c then "true" else "false") concurrency ++ ","
@@ -1398,8 +1486,10 @@ main = do
   B.writeFile testCasesFileName (encode testCases)
   putStrLn $ "Test cases saved to: " ++ testCasesFileName
 
-  let newNeuralWani = buildNeuralWani device loadedModel biDirectional topK delimiterToken
+  countsRef <- newIORef noCalls
+  let newNeuralWani = buildNeuralWani device loadedModel biDirectional topK delimiterToken prioritizer countsRef
   putStrLn $ "NeuralWani cache scope: " ++ showCacheScope cacheScope
+  putStrLn $ "NeuralWani prioritizer: " ++ showPrioritizer prioritizer
 
   forM_ timeLimits $ \timeLimit -> do
     putStrLn ""
@@ -1430,7 +1520,7 @@ main = do
       putStr $ "Test " ++ show idx ++ " [" ++ jspJsemId problem ++ "]... "
       let mSearchLogDir = if saveSearchLogs then Just (evalOutputDir </> "searchLogs") else Nothing
       neuralWaniFunc <- if cacheScope == CachePerProblem then newNeuralWani else return timeLimitNeuralWani
-      result <- try $ evaluateOneProblem proverConfig neuralWaniFunc evalOutputDir mSearchLogDir idx problem
+      result <- try $ evaluateOneProblem proverConfig neuralWaniFunc countsRef evalOutputDir mSearchLogDir idx problem
       case result of
         Right (Just r) -> do
           putStrLn $ "Normal: " ++ TL.unpack (formatTimeNominal (pseNormalTime r)) ++
