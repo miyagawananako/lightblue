@@ -94,10 +94,12 @@ data ProofSearchSetting = ProofSearchSetting {
   , enableNegativeOracle :: Bool -- Experimental, disabled by default
   , neuralWani :: Maybe (WB.Goal -> [BR.RuleLabel] -> [BR.RuleLabel]) -- Default = Nothing
   , concurrent :: Maybe Bool -- Default = Nothing (wani: concurrent unless a search log is recorded)
+  , rankCandidates :: Maybe (WB.Goal -> [WB.SubGoalSet] -> [WB.SubGoalSet]) -- Default = Nothing
+  , startDepth :: Maybe Int -- Default = Nothing (iterative deepening from depth 1)
   } -- deriving (Eq, Show)
 
 defaultProofSearchSetting :: ProofSearchSetting
-defaultProofSearchSetting = ProofSearchSetting Nothing Nothing (Just Intuitionistic) (-1) True False False Nothing False Nothing Nothing
+defaultProofSearchSetting = ProofSearchSetting Nothing Nothing (Just Intuitionistic) (-1) True False False Nothing False Nothing Nothing Nothing Nothing
 
 type Prover = DTTdB.ProofSearchQuery -> ListT IO DTTProofDiagram
 

@@ -45,12 +45,13 @@ hojo ::  DdB.Context
   -> DdB.Preterm
   -> WB.Setting
   -> M.Maybe Time.NominalDiffTime
+  -> Int
   -> IO WB.Result
-hojo varEnv sigEnv pre_type setting timeLimitDiff = 
+hojo varEnv sigEnv pre_type setting timeLimitDiff firstDepth = 
   let sigEnv' = map (Data.Bifunctor.second A.fromDT2A) sigEnv
       varEnv' = map A.fromDT2A varEnv
       arrowType = A.fromDT2A  pre_type
-      result = searchProofWithIncrementalDepth sigEnv' varEnv' arrowType 1 setting timeLimitDiff 1 (let num = WB.maxdepth setting in if num < 0 then M.Nothing else M.Just num)
+      result = searchProofWithIncrementalDepth sigEnv' varEnv' arrowType 1 setting timeLimitDiff firstDepth (let num = WB.maxdepth setting in if num < 0 then M.Nothing else M.Just num)
   in WB.debugLog (sigEnv',varEnv') arrowType 0 setting "goal" result
 
 searchProof :: WB.DeduceRule
@@ -84,7 +85,7 @@ prove'WithLog mLog psSetting@QT.ProofSearchSetting{..} (DdB.ProofSearchQuery sig
         WB.searchLog = mLog,
         WB.enableConcurrent = M.isNothing mLog && WB.enableConcurrent base
         }
-      ioResult = hojo ctx ((A.aEntityName,DdB.Type):sig) typ setting (M.maybe Nothing (\t -> M.Just $ toEnum (t * (10^9))) maxTime)
+      ioResult = hojo ctx ((A.aEntityName,DdB.Type):sig) typ setting (M.maybe Nothing (\t -> M.Just $ toEnum (t * (10^9))) maxTime) (M.fromMaybe 1 startDepth)
   in ListT.lift ioResult >>= \result ->
     ListT.fromFoldable (map A.aTreeTojTree' (WB.trees result))
 
@@ -129,6 +130,7 @@ waniSetting QT.ProofSearchSetting{..} =
         WB.enableEq = enableEquality,
         WB.enableConcurrent = M.fromMaybe True concurrent,
         WB.getPrioritizedRules = neuralWani,
+        WB.rankSubGoalSets = rankCandidates,
         WB.searchLog = Nothing,
         WB.searchLogRuleName = Nothing,
         WB.searchLogSubgoalIndex = Nothing,

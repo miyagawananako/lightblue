@@ -48,8 +48,8 @@ import Text.Printf (printf)
 import qualified ListT
 import qualified Interface.Tree as I
 import qualified Interface.Text as IText
-import Data.Maybe (mapMaybe, catMaybes)
-import Data.IORef (newIORef, readIORef, modifyIORef')
+import Data.Maybe (mapMaybe, catMaybes, isNothing)
+import Data.IORef (newIORef, readIORef, modifyIORef', atomicModifyIORef')
 import System.IO.Unsafe (unsafePerformIO)
 
 import qualified DTS.QueryTypes as QT
@@ -57,6 +57,7 @@ import qualified DTS.DTTdeBruijn as DTT
 import qualified DTS.Prover.Wani.BackwardRules as BR
 import qualified DTS.Prover.Wani.Prove as Prove
 import qualified DTS.Prover.Wani.WaniBase as WB
+import qualified DTS.Prover.Wani.Arrowterm as A
 import qualified DTS.Prover.Wani.SearchLog as SL
 import qualified DTS.DTTdeBruijn as DdB
 import qualified Data.Aeson as Aeson
@@ -145,6 +146,7 @@ data ProverConfig = ProverConfig
   { cfgMaxDepth     :: Int
   , cfgMaxTime      :: Int
   , cfgConcurrent   :: Maybe Bool  -- ^ Nothing: wani's default (concurrent unless logging)
+  , cfgStartDepth   :: Maybe Int   -- ^ Nothing: iterative deepening from depth 1
   , cfgCacheScope   :: CacheScope
   , cfgCode         :: CodeInfo
   }
@@ -506,16 +508,104 @@ buildNeuralWani device model biDirectional topK delimiterToken = do
         in filteredRuleLabels
       Nothing -> availableRuleLabels
 
+-- | Puts first the rule the problem's own proof used, to bound what reordering
+-- rules can save. Goals are keyed without the proof term, which search lacks.
+buildOracleRules :: JSeMProblemData
+                 -> IO (WB.Goal -> [BR.RuleLabel] -> [BR.RuleLabel], IO (Int, Int))
+buildOracleRules problem = do
+  countsRef <- newIORef (0 :: Int, 0 :: Int)
+  let proofRules = Map.fromListWith (\_ first -> first)
+        [ ((DdB.contxt judgment, DdB.typ judgment), ruleLabel)
+        | (judgment, dttRule) <- jspJudgmentRules problem
+        , Just ruleLabel <- [dttruleToRuleLabel dttRule]
+        ]
+      order goal availableRuleLabels =
+        let proofRule = WB.goal2NeuralWaniJudgement goal
+              >>= \judgment -> Map.lookup (DdB.contxt judgment, DdB.typ judgment) proofRules
+            applied = maybe False (`elem` availableRuleLabels) proofRule
+            counted = unsafePerformIO $ do
+              atomicModifyIORef' countsRef $ \(hits, misses) ->
+                (if applied then (hits + 1, misses) else (hits, misses + 1), ())
+              return proofRule
+        in case counted of
+             Just rule | applied -> rule : filter (/= rule) availableRuleLabels
+             _ -> availableRuleLabels
+  return (order, readIORef countsRef)
+
+-- | As 'buildOracleRules', for candidates (a rule with the hypothesis it uses).
+-- A candidate's fresh constants stand for its subgoals' proofs, so they match anything.
+buildOracleCandidates :: JSeMProblemData
+                      -> IO (WB.Goal -> [WB.SubGoalSet] -> [WB.SubGoalSet], IO (Int, Int, Int, Int))
+buildOracleCandidates problem = do
+  countsRef <- newIORef (0 :: Int, 0 :: Int, 0 :: Int, 0 :: Int)
+  -- A proof has many goals of the same context and type, such as the
+  -- formation goals of type `type`, so every term of the proof is kept.
+  let proofTerms = Map.fromListWith (flip (++))
+        [ ((DdB.contxt judgment, DdB.typ judgment), [(DdB.trm judgment, ruleLabel)])
+        | (judgment, dttRule) <- jspJudgmentRules problem
+        , Just ruleLabel <- [dttruleToRuleLabel dttRule]
+        ]
+      rank goal subGoalSets =
+        let (sig, _) = WB.conFromGoal goal
+            proof = WB.goal2NeuralWaniJudgement goal
+              >>= \judgment -> Map.lookup (DdB.contxt judgment, DdB.typ judgment) proofTerms
+            builds proofs subGoalSet = any (`buildsOne` subGoalSet) proofs
+            buildsOne (proofTerm, proofRule) (WB.SubGoalSet rule tree _ (dSide, _)) =
+              dttruleToRuleLabel rule == Just proofRule
+              && termMatches sig (DdB.betaReduce $ A.arrow2DT $ A.termfromAJudgment dSide) (DdB.betaReduce proofTerm)
+              && usesTree tree (DdB.betaReduce proofTerm)
+            (matching, rest) = maybe ([], subGoalSets) (\p -> List.partition (builds p) subGoalSets) proof
+            counted = unsafePerformIO $ do
+              atomicModifyIORef' countsRef $ \(none, zero, one, several) -> flip (,) () $ case (proof, length matching) of
+                (Nothing, _) -> (none + 1, zero, one, several)
+                (_, 0) -> (none, zero + 1, one, several)
+                (_, 1) -> (none, zero, one + 1, several)
+                _ -> (none, zero, one, several + 1)
+              return (matching ++ rest)
+        in counted
+  return (rank, readIORef countsRef)
+  where
+    termMatches sig candidate proofTerm = case candidate of
+      DdB.Con name | isNothing (lookup name sig) -> True
+      _ -> let (shape, children) = splitTerm candidate
+               (shape', children') = splitTerm proofTerm
+           in shape == shape' && length children == length children'
+              && and (zipWith (termMatches sig) children children')
+    splitTerm term = case term of
+      DdB.Pi a b -> (DdB.Pi hole hole, [a, b])
+      DdB.Lam m -> (DdB.Lam hole, [m])
+      DdB.App m n -> (DdB.App hole hole, [m, n])
+      DdB.Not a -> (DdB.Not hole, [a])
+      DdB.Sigma a b -> (DdB.Sigma hole hole, [a, b])
+      DdB.Pair m n -> (DdB.Pair hole hole, [m, n])
+      DdB.Proj s m -> (DdB.Proj s hole, [m])
+      DdB.Disj a b -> (DdB.Disj hole hole, [a, b])
+      DdB.Iota s m -> (DdB.Iota s hole, [m])
+      DdB.Unpack p l m n -> (DdB.Unpack hole hole hole hole, [p, l, m, n])
+      DdB.Succ n -> (DdB.Succ hole, [n])
+      DdB.Natrec p n e f -> (DdB.Natrec hole hole hole hole, [p, n, e, f])
+      DdB.Eq a m n -> (DdB.Eq hole hole hole, [a, m, n])
+      DdB.Refl a m -> (DdB.Refl hole hole, [a, m])
+      DdB.Idpeel p e r -> (DdB.Idpeel hole hole hole, [p, e, r])
+      _ -> (term, [])
+    hole = DdB.Type
+    -- A disjunction elimination's term is all fresh constants, so which
+    -- disjunction it eliminates shows only in its forward tree.
+    usesTree (Just tree) (DdB.Unpack p l m n) =
+      DdB.betaReduce (A.arrow2DT $ A.termfromAJudgment $ A.downSide' tree) `elem` [p, l, m, n]
+    usesTree _ _ = True
+
 -- | 単一のJSeM問題に対して証明探索を実行し、時間を計測する
 -- 実行順序を交互にすることで、ウォームアップ効果やキャッシュの影響を公平にする
 evaluateOneProblem :: ProverConfig 
                    -> (WB.Goal -> [BR.RuleLabel] -> [BR.RuleLabel])  -- ^ NeuralWani関数
+                   -> Maybe (WB.Goal -> [WB.SubGoalSet] -> [WB.SubGoalSet])  -- ^ Nothing: wani's order of candidates
                    -> FilePath                                        -- ^ 出力ベースディレクトリ
                    -> Maybe FilePath                                  -- ^ 探索ログの保存先（Nothing なら記録しない）
                    -> Int                                             -- ^ テストケース番号
                    -> JSeMProblemData
                    -> IO (Maybe ProofSearchEvalResult)
-evaluateOneProblem config neuralWaniFunc outputBaseDir searchLogDir idx problem =
+evaluateOneProblem config neuralWaniFunc rankCandidates outputBaseDir searchLogDir idx problem =
   case jspInferenceQuery problem of
     Nothing -> return Nothing
     Just query -> do
@@ -526,7 +616,8 @@ evaluateOneProblem config neuralWaniFunc outputBaseDir searchLogDir idx problem 
       let normalSetting = QT.defaultProofSearchSetting {
                 QT.maxDepth = Just (cfgMaxDepth config),
                 QT.maxTime = Just (cfgMaxTime config),
-                QT.concurrent = cfgConcurrent config
+                QT.concurrent = cfgConcurrent config,
+                QT.startDepth = cfgStartDepth config
                 }
       
       -- NeuralWani Proverの設定
@@ -534,7 +625,9 @@ evaluateOneProblem config neuralWaniFunc outputBaseDir searchLogDir idx problem 
                 QT.maxDepth = Just (cfgMaxDepth config),
                 QT.maxTime = Just (cfgMaxTime config),
                 QT.neuralWani = Just neuralWaniFunc,
-                QT.concurrent = cfgConcurrent config
+                QT.rankCandidates = rankCandidates,
+                QT.concurrent = cfgConcurrent config,
+                QT.startDepth = cfgStartDepth config
                 }
       
       -- 実行順序を交互にする（偶数番目と奇数番目で入れ替え）
@@ -714,6 +807,7 @@ saveProofSearchReport outputDir config results = do
         , ""
         , "Configuration:"
         , "  maxDepth: " ++ show (cfgMaxDepth config)
+        , "  startDepth: " ++ maybe "1" show (cfgStartDepth config)
         , "  maxTime: " ++ show (cfgMaxTime config)
         , "  concurrent: " ++ maybe "default" show (cfgConcurrent config)
         , "  cacheScope: " ++ showCacheScope (cfgCacheScope config)
@@ -967,6 +1061,12 @@ takeMaxTestCasesOption ("--maxtestcases":n:rest) = let (m, r) = takeMaxTestCases
 takeMaxTestCasesOption (x:rest) = let (m, r) = takeMaxTestCasesOption rest in (m, x:r)
 takeMaxTestCasesOption [] = (Nothing, [])
 
+takeStartDepthOption :: [String] -> (Maybe Int, [String])
+takeStartDepthOption ("--start-depth":n:rest) = let (m, r) = takeStartDepthOption rest
+                                                in (maybe (Just (readOption "--start-depth" n)) Just m, r)
+takeStartDepthOption (x:rest) = let (m, r) = takeStartDepthOption rest in (m, x:r)
+takeStartDepthOption [] = (Nothing, [])
+
 main :: IO ()
 main = do
   -- Progress lines go to a log file in background runs; without line
@@ -981,11 +1081,14 @@ main = do
       (subsampleOpt, args6) = takeSubsampleOption args5
       (balanceOpt, args7) = takeBalanceOption args6
       (evalProblemsOpt, args8) = takeEvalProblemsOption args7
-      (maxTestCasesOpt, args0) = takeMaxTestCasesOption args8
+      (maxTestCasesOpt, args9) = takeMaxTestCasesOption args8
+      (startDepthOpt, args0) = takeStartDepthOption args9
       cacheScope = maybe CachePerTimeLimit id cacheScopeOpt
       timeLimits = maybe [30000, 60000, 90000] id timeLimitsOpt
       maxTestCases = maybe 50 id maxTestCasesOpt
       saveSearchLogs = "--searchlog" `elem` args0
+      oracleCandidates = "--oracle-candidates" `elem` args0
+      oracleRules = "--oracle-rules" `elem` args0 || oracleCandidates
       -- Phase 5 costs a proof search per problem per time limit, which is not
       -- worth running while only the classifier is being measured.
       trainOnly = "--train-only" `elem` args0
@@ -1000,7 +1103,7 @@ main = do
         | "--concurrent" `elem` args0 = Just True
         | otherwise = Nothing
       args = filter (`notElem` ["--searchlog", "--sequential", "--concurrent",
-                                "--train-only", "--include-formation"]) args0
+                                "--train-only", "--include-formation", "--oracle-rules", "--oracle-candidates"]) args0
 
   when ("--sequential" `elem` args0 && "--concurrent" `elem` args0) $
     error "--sequential and --concurrent cannot be given together"
@@ -1089,7 +1192,14 @@ main = do
           , "  --searchlog   : Write each search's events to eval_T*/searchLogs/*.jsonl (forces sequential search)"
           , "  --sequential  : Run wani sequentially (use this for timings comparable with --searchlog runs)"
           , "  --concurrent  : Run wani concurrently"
+          , "  --oracle-rules : In place of the model, put first the rule each problem's own proof used"
+          , "  --oracle-candidates : As --oracle-rules, and also put first the candidates building that proof's term"
+          , "  --start-depth <n> : Both provers start iterative deepening at depth n (n = maxDepth: one depth-first search)"
           ]
+
+  -- wani searches at the start depth before checking it against the maximum.
+  forM_ startDepthOpt $ \n -> when (n < 1 || n > maxDepth) $
+    error "--start-depth must be between 1 and maxDepth"
   
   putStrLn "=== JSeM Train & Evaluate ==="
   putStrLn ""
@@ -1233,9 +1343,14 @@ main = do
       allProofName = if WB.allProof WB.statusDef then "" else "_allproof-false"
       -- Logging slows the search down, so these timings must not be read as measurements.
       searchLogName = if saveSearchLogs then "_searchlog" else ""
+      oracleName
+        | oracleCandidates = "_oracle-candidates"
+        | oracleRules = "_oracle-rules"
+        | otherwise = ""
+      startDepthName = maybe "" (\d -> "_start-depth" ++ show d) startDepthOpt
       topKDirName = (case topK of
         Nothing -> "topk_nothing"
-        Just k -> "topk_" ++ show k) ++ "_cache-" ++ showCacheScope cacheScope ++ allProofName ++ searchLogName
+        Just k -> "topk_" ++ show k) ++ "_cache-" ++ showCacheScope cacheScope ++ allProofName ++ searchLogName ++ oracleName ++ startDepthName
       newFolderPath = baseFolderPath </> topKDirName
 
   createDirectoryIfMissing True newFolderPath
@@ -1412,6 +1527,7 @@ main = do
           { cfgMaxDepth = maxDepth
           , cfgMaxTime = timeLimit
           , cfgConcurrent = concurrency
+          , cfgStartDepth = startDepthOpt
           , cfgCacheScope = cacheScope
           , cfgCode = codeInfo
           }
@@ -1429,14 +1545,23 @@ main = do
     evalResults <- forM selectedCases $ \(idx :: Int, problem) -> do
       putStr $ "Test " ++ show idx ++ " [" ++ jspJsemId problem ++ "]... "
       let mSearchLogDir = if saveSearchLogs then Just (evalOutputDir </> "searchLogs") else Nothing
-      neuralWaniFunc <- if cacheScope == CachePerProblem then newNeuralWani else return timeLimitNeuralWani
-      result <- try $ evaluateOneProblem proverConfig neuralWaniFunc evalOutputDir mSearchLogDir idx problem
+      (neuralWaniFunc, readOracleCounts) <- if oracleRules
+        then fmap Just <$> buildOracleRules problem
+        else (\f -> (f, Nothing)) <$> (if cacheScope == CachePerProblem then newNeuralWani else return timeLimitNeuralWani)
+      (rankCandidates, readCandidateCounts) <- if oracleCandidates
+        then (\(rank, readCounts) -> (Just rank, Just readCounts)) <$> buildOracleCandidates problem
+        else return (Nothing, Nothing)
+      result <- try $ evaluateOneProblem proverConfig neuralWaniFunc rankCandidates evalOutputDir mSearchLogDir idx problem
+      ruleCounts <- maybe (return "") (fmap (\(hits, misses) -> printf ", oracle applied %d/%d" hits (hits + misses))) readOracleCounts
+      candidateCounts <- maybe (return "") (fmap (\(none, zero, one, several) ->
+        printf " (candidates: no proof goal %d, none %d, one %d, several %d)" none zero one several)) readCandidateCounts
+      let oracleCounts = ruleCounts ++ candidateCounts
       case result of
         Right (Just r) -> do
           putStrLn $ "Normal: " ++ TL.unpack (formatTimeNominal (pseNormalTime r)) ++
                      " (" ++ (if pseNormalSuccess r then "OK" else "FAIL") ++ ")" ++
                      ", Neural: " ++ TL.unpack (formatTimeNominal (pseNeuralTime r)) ++
-                     " (" ++ (if pseNeuralSuccess r then "OK" else "FAIL") ++ ")"
+                     " (" ++ (if pseNeuralSuccess r then "OK" else "FAIL") ++ ")" ++ oracleCounts
           return $ Just r
         Right Nothing -> do
           putStrLn "SKIP (no inference query)"

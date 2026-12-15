@@ -388,7 +388,8 @@ deduce' goal depth setting =
                                 M.mapMaybe (`L.lookup` applicable) (getPrioritizedRules goal (map fst applicable))
                               _ -> map snd applicable
                         in return (formationResults ++ orderedApplicable ++ map snd inapplicable)
-                    subgoalsetsIO = sortSubGoalSets $ (ruleResultToSubGoalsets depth (depth < WB.debug setting) mLog gid) ruleResultsIO
+                    rank = M.maybe id (\rankSubGoalSets -> fmap (rankSubGoalSets goal)) (WB.rankSubGoalSets setting)
+                    subgoalsetsIO = rank $ sortSubGoalSets $ (ruleResultToSubGoalsets depth (depth < WB.debug setting) mLog gid) ruleResultsIO
                     resultIO = 
                         let resultDef = -- update `deduceNgLst` and `failedlst` to be used in deeper search
                                 WB.resultDef{WB.rStatus = WB.mergeStatus (WB.sStatus setting) (WB.statusDef{WB.usedMaxDepth = depth,WB.deduceNgLst = ((sig,var),arrowType) : (WB.deduceNgLst $WB.sStatus setting),WB.failedlst = maybe (WB.failedlst $WB.sStatus setting) (\arrowTerm -> (((sig,var),arrowTerm,arrowType) : (WB.failedlst $WB.sStatus setting))) justTerm})} -- Currently, `arrowType` proof search is performed under environment `con`, and to prevent infinite loops, it is set to round up when `arrowType` proof search is needed under environment `con`(★).
