@@ -164,12 +164,16 @@ subtractCalls (CallCounts c m l f) (CallCounts c' m' l' f') = CallCounts (c - c'
 -- | Passthrough pays for the judgment and the cache like Neural but keeps
 -- wani's own order, so its search tree is Normal's and the time it adds is
 -- the bare cost of asking.
+-- Frequency and Random are model-free baselines that pay the same.
 data Prioritizer = NeuralPrioritizer | PassthroughPrioritizer
+                 | FrequencyPrioritizer | RandomPrioritizer
   deriving (Eq)
 
 showPrioritizer :: Prioritizer -> String
 showPrioritizer NeuralPrioritizer      = "neural"
 showPrioritizer PassthroughPrioritizer = "passthrough"
+showPrioritizer FrequencyPrioritizer   = "frequency"
+showPrioritizer RandomPrioritizer      = "random"
 
 -- | Proverの設定
 data ProverConfig = ProverConfig
@@ -527,9 +531,9 @@ writeProofTrees baseDir baseName trees = do
 -- The cache must be created in IO: made with `unsafePerformIO $ newIORef`,
 -- GHC is free to share one cache between all the calls.
 buildNeuralWani :: Device -> Params -> Bool -> Maybe Int -> DelimiterToken 
-                -> Prioritizer -> IORef CallCounts
+                -> Prioritizer -> [BR.RuleLabel] -> IORef CallCounts
                 -> IO (WB.Goal -> [BR.RuleLabel] -> [BR.RuleLabel])
-buildNeuralWani device model biDirectional topK delimiterToken prioritizer countsRef = do
+buildNeuralWani device model biDirectional topK delimiterToken prioritizer rulesByFrequency countsRef = do
   cacheRef <- newIORef (Map.empty :: Map.Map DdB.Judgment [BR.RuleLabel])
   return $ \goal availableRuleLabels ->
     let maybeJudgment = WB.goal2NeuralWaniJudgement goal
@@ -546,9 +550,15 @@ buildNeuralWani device model biDirectional topK delimiterToken prioritizer count
               (result, forwardSec) <- case found of
                 Just cachedResult -> return (cachedResult, 0)
                 Nothing -> do
-                  let result = case prioritizer of
-                        NeuralPrioritizer -> predictRule device model judgment biDirectional topK delimiterToken
-                        PassthroughPrioritizer -> availableRuleLabels
+                  result <- case prioritizer of
+                        NeuralPrioritizer -> return $ predictRule device model judgment biDirectional topK delimiterToken
+                        PassthroughPrioritizer -> return availableRuleLabels
+                        -- Every label, not just the applicable ones: the cache is keyed by the
+                        -- judgment, and later calls with it may allow other rules (e.g. DisjElim).
+                        FrequencyPrioritizer -> return $ List.sortOn
+                          (\r -> maybe (length rulesByFrequency) id (List.elemIndex r rulesByFrequency))
+                          allLabels
+                        RandomPrioritizer -> shuffleM allLabels
                   evaluate (foldr seq () result)
                   t2 <- getMonotonicTime
                   modifyIORef' cacheRef (Map.insert judgment result)
@@ -557,8 +567,8 @@ buildNeuralWani device model biDirectional topK delimiterToken prioritizer count
               atomicModifyIORef' countsRef $ \(CallCounts c m l f) ->
                 (CallCounts (c + 1) (m + miss) (l + t1 - t0) (f + forwardSec), ())
               return $ case prioritizer of
-                NeuralPrioritizer -> result
                 PassthroughPrioritizer -> availableRuleLabels
+                _ -> result
 
             filteredRuleLabels = filter (`elem` availableRuleLabels) predictedRuleLabels
         in filteredRuleLabels
@@ -997,7 +1007,9 @@ takePrioritizerOption ("--prioritizer":p:rest) = let (m, r) = takePrioritizerOpt
                                                 in (maybe (Just (parse p)) Just m, r)
   where parse "neural"      = NeuralPrioritizer
         parse "passthrough" = PassthroughPrioritizer
-        parse x = error $ "--prioritizer must be neural or passthrough: " ++ x
+        parse "frequency"   = FrequencyPrioritizer
+        parse "random"      = RandomPrioritizer
+        parse x = error $ "--prioritizer must be neural, passthrough, frequency or random: " ++ x
 takePrioritizerOption (x:rest) = let (m, r) = takePrioritizerOption rest in (m, x:r)
 takePrioritizerOption [] = (Nothing, [])
 
@@ -1171,12 +1183,23 @@ main = do
           , "  --timelimits <ms,...> : Time limits to evaluate, comma separated (default: 30000,60000,90000)"
           , "  --cachescope <s>      : Lifetime of the NeuralWani prediction cache: problem or timelimit (default: timelimit)"
           , "  --prioritizer <p>     : neural, or passthrough to keep wani's order while paying for the cache (default: neural)"
+          , "                          frequency (most frequent training rule first) or random, as model-free baselines"
           , "  --problems <id,...>   : Evaluate only these JSeM ids, keeping their test case numbers (default: all)"
           , "  --searchlog   : Write each search's events to eval_T*/searchLogs/*.jsonl (forces sequential search)"
           , "  --sequential  : Run wani sequentially (use this for timings comparable with --searchlog runs)"
           , "  --concurrent  : Run wani concurrently"
           ]
   
+  -- Without --llm-train the JSeM split is redrawn each run, so it is not the reused model's training data.
+  when (prioritizer == FrequencyPrioritizer && reuseDir /= Nothing && llmTrainOpt == Nothing) $
+    error "--prioritizer frequency with --reuse needs --llm-train"
+  -- topK prunes only the neural ranking, so the baselines would search more rules.
+  when (prioritizer `elem` [FrequencyPrioritizer, RandomPrioritizer] && topK /= Nothing) $
+    error "--prioritizer frequency and random cannot be combined with topK"
+  -- Concurrent threads can cache different shuffles for one judgment.
+  when (prioritizer == RandomPrioritizer && concurrency /= Just False) $
+    error "--prioritizer random needs --sequential"
+
   putStrLn "=== JSeM Train & Evaluate ==="
   putStrLn ""
   
@@ -1487,9 +1510,12 @@ main = do
   putStrLn $ "Test cases saved to: " ++ testCasesFileName
 
   countsRef <- newIORef noCalls
-  let newNeuralWani = buildNeuralWani device loadedModel biDirectional topK delimiterToken prioritizer countsRef
+  let rulesByFrequency = map fst (countRule (map snd trainData))
+  let newNeuralWani = buildNeuralWani device loadedModel biDirectional topK delimiterToken prioritizer rulesByFrequency countsRef
   putStrLn $ "NeuralWani cache scope: " ++ showCacheScope cacheScope
   putStrLn $ "NeuralWani prioritizer: " ++ showPrioritizer prioritizer
+  when (prioritizer == FrequencyPrioritizer) $
+    putStrLn $ "Rules by training frequency: " ++ show rulesByFrequency
 
   forM_ timeLimits $ \timeLimit -> do
     putStrLn ""
