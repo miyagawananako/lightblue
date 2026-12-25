@@ -66,7 +66,7 @@ import qualified Data.Maybe as M
 import Data.Store (Store(..))
 import qualified GHC.Generics as G
 
-data ArrowSelector = ArrowFst | ArrowSnd deriving (Eq, Show, G.Generic, Store)
+data ArrowSelector = ArrowFst | ArrowSnd deriving (Eq, Ord, Show, G.Generic, Store)
 -- | Arrowterm
 data Arrowterm =
   Conclusion DdB.Preterm -- ^ 末尾の部分
@@ -80,7 +80,7 @@ data Arrowterm =
   | ArrowDisj Arrowterm Arrowterm
   | ArrowIota ArrowSelector Arrowterm
   | ArrowUnpack Arrowterm Arrowterm Arrowterm Arrowterm
-  deriving (Eq, G.Generic, Store)
+  deriving (Eq, Ord, G.Generic, Store)
 -- | DTT.Preterm型に変換して得たテキストを加工している
 instance Show Arrowterm where
   show term  = show $ arrow2DT term -- prestr2arrowstr ((filter (/= ' ') . show . arrow2DT) term) term
@@ -274,7 +274,7 @@ data AJudgment =
   AEnv
   Arrowterm -- ^ term
   Arrowterm -- ^ type
-    deriving (Eq,Show)
+    deriving (Eq,Ord,Show)
 
 a2dtJudgment :: AJudgment -> DdB.Judgment
 a2dtJudgment (AJudgment con env aterm atype) = DdB.Judgment (map (\(a,b)->(a,arrow2DT b)) con) (map arrow2DT env) (arrow2DT aterm) (arrow2DT atype)

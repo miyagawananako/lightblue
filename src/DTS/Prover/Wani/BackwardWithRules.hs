@@ -22,6 +22,7 @@ import qualified Debug.Trace as D
 import qualified Data.Maybe as M
 
 import qualified Data.Time.Clock as Time
+import Data.Containers.ListUtils (nubOrd)
 
 import Control.Concurrent
 import Control.Concurrent.Async
@@ -175,7 +176,7 @@ deduceWithSubGoalset (WB.SubGoalSet rule maybeTree subgoals dSide) depth setting
                             _ -> maybe [] (\tree -> let j = A.downSide' tree in [(A.envfromAJudgment j, A.termfromAJudgment j)]) maybeTree
                         setting' = setting{WB.sStatus = (WB.sStatus setting){WB.usedDisJoint = disjUsed++(WB.usedDisJoint$WB.sStatus setting),WB.allProof = applyAllProofPolicy (WB.allProofPolicyFromSubGoal subgoal) (WB.allProof $ WB.sStatus setting)}}
                     in 
-                    deduce' goal depth setting' >>= \newResult -> return (map (\tree -> (newResult{WB.trees = [tree]}):results) (L.nub $ WB.trees newResult))
+                    deduce' goal depth setting' >>= \newResult -> return (map (\tree -> (newResult{WB.trees = [tree]}):results) (nubOrd $ WB.trees newResult))
                 M.Nothing -> return []
         -- deduceWithAntecedentsetAndSubGoal :: IO [[WB.Result]] -> Subgoal -> IO [[WB.Result]]
         deduceWithAntecedentsetAndSubGoal resultsetIOs subgoal = resultsetIOs >>= \resultset -> foldMap (deduceWithAntecedentsAndSubGoal subgoal) resultset
@@ -222,7 +223,7 @@ deduceWithSubGoalsetsSequential subgoalsets depth setting resultDef justTerm arr
         )
         (return resultDef)
         subgoalsets
-    ) >>= \result' -> return $ result'{WB.rStatus = (WB.rStatus result'){WB.deduceNgLst = WB.deduceNgLst$WB.sStatus setting}}{WB.trees = filter (provesGoal justTerm arrowType) $ L.nub$ WB.trees result'}
+    ) >>= \result' -> return $ result'{WB.rStatus = (WB.rStatus result'){WB.deduceNgLst = WB.deduceNgLst$WB.sStatus setting}}{WB.trees = filter (provesGoal justTerm arrowType) $ nubOrd $ WB.trees result'}
 
 deduceWithSubGoalsetsConcurrent :: [WB.SubGoalSet] -> WB.Depth -> WB.Setting -> WB.Result -> M.Maybe A.Arrowterm -> A.Arrowterm -> IO WB.Result
 deduceWithSubGoalsetsConcurrent subgoalsets depth setting resultDef justTerm arrowType = 
@@ -245,7 +246,7 @@ deduceWithSubGoalsetsConcurrent subgoalsets depth setting resultDef justTerm arr
     in mapConcurrently_ worker subgoalsets >>
       readIORef resultRef >>= \result' ->
         let
-          trees = filter (provesGoal justTerm arrowType) (L.nub $ WB.trees result')
+          trees = filter (provesGoal justTerm arrowType) (nubOrd $ WB.trees result')
         in pure $ result'{ WB.rStatus =(WB.rStatus result'){ WB.deduceNgLst = WB.deduceNgLst $ WB.sStatus setting }, WB.trees = trees}
 
 -- | deduce'

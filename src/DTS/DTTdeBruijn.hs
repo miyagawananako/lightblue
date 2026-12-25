@@ -47,7 +47,7 @@ import Interface.HTML                 --lightblue
 import DTS.GeneralTypeQuery           --lightblue
 
 -- | 'Proj' 'Fst' m is the first projection of m, while 'Proj' 'Snd' m is the second projection of m.
-data Selector = Fst | Snd deriving (Eq, Show, G.Generic, Store, NFData)
+data Selector = Fst | Snd deriving (Eq, Ord, Show, G.Generic, Store, NFData)
 
 -- | Print a selector as "1" or "2".
 instance SimpleText Selector where
@@ -98,7 +98,7 @@ data Preterm =
   | Refl Preterm Preterm           -- ^ refl
   | Idpeel Preterm Preterm Preterm -- ^ idpeel P E R
   -- | ToDo: add First Universe
-  deriving (Eq, G.Generic, NFData)
+  deriving (Eq, Ord, G.Generic, NFData)
 
 makeStore ''LazyT.Text
 

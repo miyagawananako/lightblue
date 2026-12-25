@@ -17,13 +17,13 @@ import qualified Interface.Tree as UDT
 import qualified DTS.QueryTypes as QT
 
 import qualified Data.Text.Lazy as T 
-import qualified Data.List as L 
 import qualified Data.Maybe as M
 import qualified Debug.Trace as D
 import qualified ListT as ListT
 import qualified Control.Monad.Trans.Class as ListT
 
 import qualified Data.Time.Clock as Time
+import Data.Containers.ListUtils (nubOrd)
 
 import qualified Interface.HTML as HTML
 import qualified Data.Bifunctor
@@ -54,7 +54,7 @@ hojo varEnv sigEnv pre_type setting timeLimitDiff =
 searchProof :: WB.DeduceRule
 searchProof a b c d setting= 
   BR.deduce a b c d setting
-    >>= \result -> return result{WB.trees = L.nub (WB.trees result)}
+    >>= \result -> return result{WB.trees = nubOrd (WB.trees result)}
 
 searchProofWithIncrementalDepth :: A.SAEnv -> A.AEnv -> WB.AType -> WB.Depth -> WB.Setting -> M.Maybe Time.NominalDiffTime ->  Int -> M.Maybe Int-> IO WB.Result
 searchProofWithIncrementalDepth a b c d setting timeLimitDiff currentDepth maybeLim =
